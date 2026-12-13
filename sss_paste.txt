@@ -1,0 +1,2018 @@
+#!/usr/bin/env python3
+"""SHARED-STATE SYSTEMS - one-file reproducible simulation suite. SIMULATION ONLY (Stim circuits + PyMatching decoding; no hardware, no people).
+HOW TO USE: save this whole text as sss_paste.py and run:   pip install stim==1.16.0 pymatching==2.4.0 numpy scipy   then   python sss_paste.py
+It unpacks the code and the reference results into ./sss_run/, runs the quick suite (about 2-5 minutes), compares every count with the saved reference,
+and prints a report ending in OVERALL: PASS or FAIL. Do not edit anything. If you cannot run code or install the packages, say so; do not invent results.
+(Unit tests, the 97-qubit full sweeps and the Docker file are only in the zip package.)"""
+import os, subprocess, sys
+BUNDLE = r'''
+@@@FILE run_suite.py
+#!/usr/bin/env python3
+"""One entry point. SIMULATION ONLY (Stim circuits + PyMatching decoding, no hardware, no real people).
+    python run_suite.py --mode quick     # a few minutes on 2 cores: every code family, leakage, correlated errors, tests, tier table
+    python run_suite.py --mode full      # hours: also re-runs the large sweeps (97-qubit codes etc.) behind the tier table
+    python run_suite.py --list           # show the jobs
+Output goes to ./out (override --out). The last lines print PASS / FAIL and write out/report.md, which is what you paste back."""
+import argparse, json, os, platform, subprocess, sys, time, concurrent.futures as cf
+ROOT = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, ROOT)
+import manifest, verify
+
+PINNED = dict(stim="1.16.0", pymatching="2.4.0", numpy="2.5.3", scipy="1.18.1")
+
+
+def versions():
+    out = {"python": platform.python_version()}
+    for m in PINNED:
+        try: out[m] = __import__(m).__version__
+        except Exception as e: out[m] = f"MISSING ({e})"
+    return out
+
+
+def run_job(j, outdir):
+    env = dict(os.environ, PYTHONPATH=ROOT, REAL5_CODE=j["code"], REAL5_D=str(j["d"]), REAL5_P=str(j["p"]), **j["env"])
+    jd = os.path.join(outdir, j["id"]); os.makedirs(jd, exist_ok=True)
+    t = time.time(); r = subprocess.run([sys.executable, "-m", "hybrid.real5", str(j["shots"]), str(j["eta"])], cwd=jd, env=env, capture_output=True, text=True)
+    return j["id"], r.returncode, time.time() - t, r.stderr[-400:]
+
+
+def step(name, cmd, outdir, env_extra=None):
+    env = dict(os.environ, PYTHONPATH=ROOT, **(env_extra or {})); t = time.time()
+    r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True)
+    open(os.path.join(outdir, f"step_{name}.txt"), "w").write(r.stdout + r.stderr)
+    return r.returncode, r.stdout, time.time() - t
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("--mode", choices=["quick", "full"], default="quick"); ap.add_argument("--out", default="out")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1); ap.add_argument("--list", action="store_true"); a = ap.parse_args()
+    jobs = [j for j in manifest.JOBS if a.mode == "full" or j["tier"] == "quick"]
+    if a.list:
+        for j in jobs: print(j["id"], j["code"], f"d={j['d']}", f"{j['qubits']} qubits", f"{j['shots']} shots", j["env"])
+        return 0
+    outdir = os.path.abspath(a.out); os.makedirs(outdir, exist_ok=True); v = versions(); lines = []; fails = 0
+    print("versions:", v); t0 = time.time()
+    drift = [f"{k} {v[k]} (pinned {PINNED[k]})" for k in PINNED if v[k] != PINNED[k]]
+    with cf.ThreadPoolExecutor(a.jobs) as ex:
+        futs = [ex.submit(run_job, j, outdir) for j in jobs]
+        for f in cf.as_completed(futs):
+            i, rc, dt, err = f.result(); print(f"  job {i}: {'ok' if rc == 0 else 'ERROR ' + err} ({dt:.0f}s)", flush=True); fails += rc != 0
+    rep, worst = verify.main(outdir, jobs)
+    if os.path.isdir(os.path.join(ROOT, "tests")): rc, out, _ = step("pytest", [sys.executable, "-m", "pytest", "-q", "tests"], outdir); tests_ok = rc == 0
+    else: out, tests_ok = "skipped: tests/ not included in this bundle", True
+    ref_tbl = os.path.join(verify.REF, "tiers_table.txt")
+    rc2, tbl, _ = step("tiers", [sys.executable, "-m", "hybrid.tiers"], outdir, {"RESULTS_DIR": verify.REF}); tbl_ok = rc2 == 0 and tbl.strip() == open(ref_tbl).read().strip()
+    smoke = {}
+    for m in ("hybrid.tidal_sync", "hybrid.lag_control", "hybrid.plugin", "hybrid.rules"):
+        rc3, o3, _ = step(m.split(".")[1], [sys.executable, "-m", m], outdir); smoke[m] = rc3 == 0
+    L = [f"# Suite report ({a.mode})", "", f"versions: {v}"]
+    if drift: L += ["", "NOTE library versions differ from the pinned ones: " + "; ".join(drift) + ". Small count differences then show as STATISTICAL, not a failure."]
+    L += ["", "| job | check | status | reference | this run |", "|---|---|---|---|---|"]
+    for jid, rows in rep["jobs"].items():
+        for chk, st, ra, rb in rows: L.append(f"| {jid} | {chk} | {st} | {ra} | {rb} |")
+    L += ["", f"file integrity (SHA256SUMS.txt): {'OK' if not rep['file_check'] else rep['file_check']}", f"pytest: {'PASS' if tests_ok else 'FAIL'}  ({out.strip().splitlines()[-1] if out.strip() else ''})",
+          f"tier table matches reference: {'PASS' if tbl_ok else 'FAIL'}", f"smoke runs: {smoke}", f"job errors: {fails}", f"wall time: {time.time() - t0:.0f}s"]
+    ok = worst != "FAIL" and tests_ok and tbl_ok and fails == 0 and all(smoke.values())
+    L += ["", f"OVERALL: {'PASS' if ok else 'FAIL'}  (worst count check: {worst})", "", "Simulation only. Passing means the numbers reproduce, not that any hardware does."]
+    open(os.path.join(outdir, "report.md"), "w").write("\n".join(L)); json.dump(rep, open(os.path.join(outdir, "report.json"), "w"), indent=1, default=str)
+    print("\n".join(L)); return 0 if ok else 1
+
+
+if __name__ == "__main__": sys.exit(main())
+@@@FILE verify.py
+#!/usr/bin/env python3
+"""Compare fresh results with reference_results/. Usage: python verify.py OUT_DIR   (run_suite.py calls this for you).
+EXACT = identical counts (same seeds, same library versions). STATISTICAL = counts differ but are within Poisson noise
+(different library versions can reshuffle random streams). FAIL = outside noise, which means the code or the physics changed."""
+import json, math, os, sys, hashlib
+ROOT = os.path.dirname(os.path.abspath(__file__)); REF = os.path.join(ROOT, "reference_results")
+
+
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def compare_counts(ref, new):
+    if ref == new: return "EXACT"
+    return "STATISTICAL" if abs(ref - new) <= 4 * math.sqrt(ref + new + 1) + 3 else "FAIL"
+
+
+def compare_job(jid, name, outdir, check_leak):
+    rf, nf = os.path.join(REF, "jobs", jid + ".json"), os.path.join(outdir, jid, name)
+    if not os.path.exists(nf): return [("missing output", "FAIL", "", "")]
+    r, n = json.load(open(rf)), json.load(open(nf)); rows = []
+    if r["shots"] != n["shots"]: rows.append(("shots", "FAIL", r["shots"], n["shots"]))
+    for arm in ("hard", "soft", "soft_x2"):
+        a, b = r["bit_flip_errors"][arm], n["bit_flip_errors"][arm]; rows.append((f"errors[{arm}]", compare_counts(a, b), a, b))
+    fa, fb = r["phase_floor"], n["phase_floor"]; rows.append(("phase_floor", "EXACT" if math.isclose(fa, fb, rel_tol=1e-9) else "FAIL", fa, fb))
+    if check_leak:
+        for arm in ("hard", "soft", "soft_x2"):
+            a, b = r["leak_variant_mean_rate"][arm], n["leak_variant_mean_rate"][arm]
+            ok = "EXACT" if math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) else ("STATISTICAL" if abs(a - b) <= 0.01 + 0.5 * max(a, b) else "FAIL")
+            rows.append((f"leak_mean[{arm}]", ok, a, b))
+    return rows
+
+
+def files_check():
+    sums = os.path.join(ROOT, "SHA256SUMS.txt"); bad = []
+    if not os.path.exists(sums): return ["SHA256SUMS.txt missing"]
+    for line in open(sums):
+        h, p = line.strip().split("  ", 1); fp = os.path.join(ROOT, p)
+        if not os.path.exists(fp): bad.append(f"missing {p}")
+        elif sha(fp) != h: bad.append(f"changed {p}")
+    return bad
+
+
+def main(outdir, jobs):
+    report = dict(jobs={}, summary={}); worst = "EXACT"; order = {"EXACT": 0, "STATISTICAL": 1, "FAIL": 2}
+    for j in jobs:
+        from manifest import out_name
+        name = out_name(j)
+        if not os.path.exists(os.path.join(REF, "jobs", j["id"] + ".json")): report["jobs"][j["id"]] = [("no reference file", "FAIL", name, "")]; worst = "FAIL"; continue
+        rows = compare_job(j["id"], name, outdir, check_leak=bool(j.get("check_leak")))
+        report["jobs"][j["id"]] = rows
+        for _, st, _, _ in rows:
+            if order.get(st, 2) > order[worst]: worst = st
+    bad = files_check(); report["file_check"] = bad
+    if bad: worst = "FAIL"
+    report["summary"]["overall"] = worst
+    return report, worst
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, ROOT); from manifest import JOBS
+    rep, w = main(sys.argv[1] if len(sys.argv) > 1 else ".", [j for j in JOBS if j["tier"] == "quick"])
+    print(json.dumps(rep, indent=1, default=str)); sys.exit(0 if w != "FAIL" else 1)
+@@@FILE manifest.py
+"""The exact list of runs. Every run is seeded inside hybrid/real5.py, so the same job gives the same counts on the same library versions.
+SIMULATION ONLY: nothing here touches hardware."""
+import os
+
+
+def out_name(j):
+    c = j["code"]; e = j.get("env", {})
+    corr = e.get("REAL5_CORR")
+    return f"real5_results_{c}_d{j['d']}_eta{int(j.get('eta', 1000))}_P{float(j.get('p', 0.002)):g}{'_C%g' % float(corr) if corr else ''}.json"
+
+
+def job(id_, code, d, shots, tier, p=0.002, eta=1000, check_leak=False, **env):
+    return dict(id=id_, check_leak=check_leak, code=code, d=d, shots=shots, tier=tier, p=p, eta=eta, env={k: str(v) for k, v in env.items()},
+                qubits=(2 * d - 1 if code == "rep" else 2 * d * d - 1))
+
+
+# QUICK: a few minutes on 2 cores. Covers every code family, leakage and correlated errors.
+QUICK = [
+    job("q_rep_d3_leak", "rep", 3, 100_000, "quick", REAL5_LEAKN=6, REAL5_NV=500, check_leak=True),
+    job("q_rep_d8", "rep", 8, 100_000, "quick", REAL5_NOLEAK=1),
+    job("q_rep_d8_corr", "rep", 8, 100_000, "quick", REAL5_NOLEAK=1, REAL5_CORR=0.0005),
+    job("q_surf_z_d3", "surface_z", 3, 20_000, "quick", REAL5_NOLEAK=1),
+    job("q_surf_x_d3", "surface_x", 3, 20_000, "quick", REAL5_NOLEAK=1),
+    job("q_xzzx_z_d4", "xzzx_z", 4, 20_000, "quick", REAL5_NOLEAK=1),
+    job("q_xzzx_x_d4", "xzzx_x", 4, 20_000, "quick", REAL5_NOLEAK=1),
+    # ESTIMATE calibrated to Amazon's published Ocelot figures (arXiv 2409.13025, |alpha|^2 = 2): phase flip ~9.6% and bit flip ~0.35% per CX^2 cycle -> bias ~27.
+    # P = 0.04 gives ~9.3% / ~0.35% per data qubit per round in this circuit model. Readout sigma 0.54 is NOT their readout. A simulation near published numbers, not their hardware.
+    job("q_ocelot_d3", "rep", 3, 300_000, "quick", p=0.04, eta=27, REAL5_NOLEAK=1),
+    job("q_ocelot_d5", "rep", 5, 300_000, "quick", p=0.04, eta=27, REAL5_NOLEAK=1),
+    job("q_ocelot_d7", "rep", 7, 300_000, "quick", p=0.04, eta=27, REAL5_NOLEAK=1),
+]
+JOBS = list(QUICK)  # extended below by full_manifest.py when present
+try:
+    from full_manifest import FULL
+    JOBS += FULL
+except ImportError:
+    pass
+@@@FILE bci_glasses/__init__.py
+"""Social Link: reference software for the eye-tracking + back-of-head SSVEP glasses (Quantum Brain AI, owner Mario Ferman).
+All performance targets are SYNTHETIC until Phase 1 replays real recordings."""
+@@@FILE bci_glasses/secure_link.py
+"""Authenticated UDP messages between the watch and the puck (Beam Pro). SYNTHETIC/desk-tested only; not run on a watch.
+
+Wire format (one UDP datagram):   <json bytes> "." <64 hex chars>
+    The hex is HMAC-SHA256(key, <json bytes exactly as sent>). The verifier hashes the bytes it received, so no JSON
+    canonicalisation is needed and Python and Kotlin cannot disagree on number or key formatting.
+Every message carries "t" (sender unix seconds) and "n" (random 64-bit nonce, hex). The verifier rejects:
+    bad or missing signature, |now - t| > max_skew_s (stale or replayed later), and any nonce it has already seen.
+Key: 16 or more random bytes, shared once by hand (never stored in config.yaml). Generate: python -m bci_glasses.secure_link
+Set it on the puck as env SOCIAL_LINK_KEY (hex) and on the watch in res/values/secret.xml (link_key_hex)."""
+import hashlib, hmac, json, os, secrets, time
+from collections import OrderedDict
+
+MIN_KEY_BYTES = 16
+KEY_ENV = "SOCIAL_LINK_KEY"
+
+
+def generate_key():
+    """Output: 64 hex chars (32 random bytes) to paste into SOCIAL_LINK_KEY and the watch's secret.xml."""
+    return secrets.token_hex(32)
+
+
+def parse_key(hex_str):
+    """Input: hex string. Output: key bytes. Raises ValueError if it is not hex or shorter than 16 bytes."""
+    try: k = bytes.fromhex((hex_str or "").strip())
+    except ValueError: raise ValueError("link key must be hex")
+    if len(k) < MIN_KEY_BYTES: raise ValueError(f"link key must be at least {MIN_KEY_BYTES} bytes; run python -m bci_glasses.secure_link")
+    return k
+
+
+def load_key(env=KEY_ENV):
+    """Output: key bytes from the environment variable (default SOCIAL_LINK_KEY). Raises ValueError if unset or weak."""
+    return parse_key(os.environ.get(env, ""))
+
+
+def sign(msg, key, now=None):
+    """Sign one message. Inputs: msg dict (JSON-serialisable); key bytes; now (unix s, default time.time()).
+    Output: datagram bytes. Adds 't' (if absent) and a fresh nonce 'n'."""
+    body = dict(msg); body.setdefault("t", time.time() if now is None else now); body["n"] = secrets.token_hex(8)
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    return raw + b"." + hmac.new(key, raw, hashlib.sha256).hexdigest().encode()
+
+
+class Verifier:
+    """Checks signature, freshness and nonce reuse. One instance per receiving socket."""
+    def __init__(self, key, max_skew_s=30.0, cache=2048):
+        """Inputs: key bytes; max_skew_s (allowed clock difference, s); cache (nonces remembered)."""
+        if len(key) < MIN_KEY_BYTES: raise ValueError("weak key")
+        self.key, self.skew, self.cache, self.seen = key, max_skew_s, cache, OrderedDict()
+    def verify(self, packet, now=None):
+        """Input: datagram bytes. Output: the message dict, or None if anything is wrong (caller must ignore the packet)."""
+        try:
+            raw, _, sig = bytes(packet).rpartition(b".")
+            if not raw or len(sig) != 64: return None
+            good = hmac.new(self.key, raw, hashlib.sha256).hexdigest().encode()
+            if not hmac.compare_digest(good, sig): return None
+            m = json.loads(raw); t, n = float(m["t"]), str(m["n"])
+        except (ValueError, KeyError, TypeError): return None
+        if abs((time.time() if now is None else now) - t) > self.skew or n in self.seen: return None
+        self.seen[n] = t
+        while len(self.seen) > self.cache: self.seen.popitem(last=False)
+        return m
+
+
+if __name__ == "__main__":
+    print(generate_key())
+@@@FILE decision_core/__init__.py
+"""decision_core: shared 'decide, abstain, escalate' tools used by both the brain-interface decoder and quantum error-correction experiments.
+Pure numpy; no domain code. SYNTHETIC-tested only."""
+from .core import fit_confidence_cut, fit_gate, HysteresisLadder, wilson
+@@@FILE decision_core/adaptive.py
+"""Drift-triggered adaptive decoder weights. The brain-interface drift-test pattern (z-test on a rolling statistic, two checks in a row) watches the
+detection-event rate; when it fires, edge error probabilities are re-estimated from recent syndromes (pair-correlation estimator of Spitz et al. 2018)
+and the matching decoder is rebuilt. SIMULATION ONLY."""
+import numpy as np, stim, pymatching
+
+
+def add_fault(circ, qubit, p_extra):
+    """Copy of a Stim circuit with an extra bit-flip channel p_extra on one data qubit once per round (a 'bad qubit'). Unknown to the decoder."""
+    out = stim.Circuit()
+    for inst in circ:
+        if isinstance(inst, stim.CircuitRepeatBlock): out.append(stim.CircuitRepeatBlock(inst.repeat_count, add_fault(inst.body_copy(), qubit, p_extra)))
+        else:
+            out.append(inst)
+            if inst.name == "DEPOLARIZE1": out.append("X_ERROR", [qubit], p_extra)
+    return out
+
+
+def matching_from(c): return pymatching.Matching.from_detector_error_model(c.detector_error_model(decompose_errors=True))
+
+
+def estimate_matching(m_nominal, det, floor=True):
+    """Rebuild a matching graph with edge probabilities estimated from detection events alone. Inputs: nominal Matching (gives graph and fault ids), det (n, D) bool.
+    Output: new Matching. floor=True (v7.0 fix): an edge's estimated probability is never allowed below its nominal (calibrated) value. Without it, readout noise inflates neighbouring estimates, boundary edges
+    are estimated at ~0, the decoder stops using them, and MORE data makes it WORSE (circuit-level d=5 with noisy readout: 2,176 / 2,387 / 2,618 errors from 20k / 60k / 200k estimation shots, nominal 2,162). Space/time edges use the pair-correlation estimator; boundary edges use first-order x_i minus the neighbouring edges."""
+    det = det.astype(bool); x = det.mean(0); m2 = pymatching.Matching(); inner = {}; bnd = []
+    for u, v, a in m_nominal.edges():
+        if v is None: bnd.append((u, a)); continue
+        xij = (det[:, u] & det[:, v]).mean(); den = 1 - 2 * x[u] - 2 * x[v] + 4 * xij
+        t = 1 - 4 * (xij - x[u] * x[v]) / den if den > 1e-9 else 1.0
+        p = float(np.clip(0.5 - 0.5 * np.sqrt(max(t, 0.0)), 1e-6, 0.4999)); inner[(u, v)] = p; inner_nom = a.get("error_probability", 0.0) if floor else 0.0; p = max(p, inner_nom) if floor else p
+        m2.add_edge(u, v, fault_ids=a["fault_ids"], weight=float(np.log((1 - p) / p)), error_probability=p, merge_strategy="replace")
+    for u, a in bnd:
+        s = sum(p for (i, j), p in inner.items() if u in (i, j)); p = float(np.clip(x[u] - s, 1e-6, 0.4999)); p = max(p, a.get("error_probability", 0.0)) if floor else p
+        m2.add_boundary_edge(u, fault_ids=a["fault_ids"], weight=float(np.log((1 - p) / p)), error_probability=p, merge_strategy="replace")
+    return m2
+
+
+class DriftTrigger:
+    """Fires when the mean detection events per block of shots sits z_cut standard errors above baseline for `sustain` blocks in a row."""
+    def __init__(self, base_mean, base_sd, block=1000, z_cut=4.0, sustain=2):
+        self.mu, self.se, self.z, self.sustain, self.hits = base_mean, base_sd / np.sqrt(block), z_cut, sustain, 0
+    def update(self, block_mean):
+        self.hits = self.hits + 1 if (block_mean - self.mu) / self.se > self.z else 0
+        return self.hits >= self.sustain
+@@@FILE decision_core/core.py
+"""Domain-free decision tools, ported from bci_glasses (reject margin, calibration-only threshold fit, hysteresis ladder)."""
+import math
+from collections import deque
+import numpy as np
+
+
+def wilson(k, n, z=1.96):
+    """95% Wilson interval for k successes in n trials. Output: (low, high) fractions."""
+    if n == 0: return (0.0, 1.0)
+    p = k / n; d = 1 + z * z / n; c = p + z * z / (2 * n); h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return ((c - h) / d, (c + h) / d)
+
+
+def fit_confidence_cut(conf, correct, max_error_rate):
+    """Smallest confidence cut whose ACCEPTED decisions have error rate <= max_error_rate. Fit on CALIBRATION data only.
+    Inputs: conf (n,) higher = more confident; correct (n,) bool; max_error_rate. Output: (cut, accept_fraction, accepted_accuracy).
+    Use `conf >= cut` to accept. If the target is unreachable, nothing is accepted (cut above the maximum)."""
+    conf = np.asarray(conf, float); ok = np.asarray(correct, bool); o = np.argsort(-conf, kind="stable"); c, k = conf[o], ok[o]
+    n_ok = np.cumsum(k); err = 1 - n_ok / np.arange(1, len(k) + 1)
+    # only cut between distinct confidence values so ties are accepted or rejected together
+    last = np.r_[c[1:] != c[:-1], True]; good = np.flatnonzero((err <= max_error_rate) & last)
+    if len(good) == 0: return float(c[0]) + 1e-9, 0.0, float("nan")
+    j = good[-1]; return float(c[j]), float((j + 1) / len(k)), float(1 - err[j])
+
+
+def fit_gate(score, fast_correct, max_error_rate):
+    """Two-tier gate: send a case to the fast tier when score (higher = harder) is at or below the returned cut.
+    Inputs: score (n,), fast_correct (n,) bool (would the fast tier have been right), max_error_rate allowed among fast-handled cases.
+    Output: (cut, fast_fraction, fast_error_rate). Fit on calibration data only."""
+    cut, frac, acc = fit_confidence_cut(-np.asarray(score, float), fast_correct, max_error_rate)
+    return -cut, frac, (1 - acc if acc == acc else float("nan"))
+
+
+class HysteresisLadder:
+    """Ordered modes (fast -> safe). Step down when rolling accuracy < floor for `sustain` checks in a row; step up when >= floor + hysteresis
+    for `sustain` checks AND allowed(mode_index) is True. Generalised from bci_glasses.mode_selector.ModeSelector."""
+    def __init__(self, modes, floor=0.90, hysteresis=0.02, window=50, every=10, sustain=2, allowed=None):
+        self.modes, self.floor, self.h, self.every, self.sustain = list(modes), floor, hysteresis, every, sustain
+        self.i = 0; self.hist = deque(maxlen=window); self.low = self.high = self.k = 0; self.allowed = allowed or (lambda i: True)
+    @property
+    def mode(self): return self.modes[self.i]
+    def record(self, correct):
+        self.hist.append(bool(correct)); self.k += 1
+        if len(self.hist) < self.hist.maxlen or self.k % self.every: return self.mode
+        acc = sum(self.hist) / len(self.hist); self.low = self.low + 1 if acc < self.floor else 0; self.high = self.high + 1 if acc >= self.floor + self.h else 0
+        if self.low >= self.sustain and self.i < len(self.modes) - 1: self.i += 1; self.hist.clear(); self.low = 0
+        elif self.high >= self.sustain and self.i > 0 and self.allowed(self.i - 1): self.i -= 1; self.hist.clear(); self.high = 0
+        return self.mode
+@@@FILE hybrid/__init__.py
+"""hybrid: routing prototype that puts quantum, classical and brain-interface parts on separate timescales. SIMULATION/ARCHITECTURE ONLY."""
+from .orchestrator import Tier, route, Hybrid, CYCLE_S, BCI_SELECT_S
+from .placement import Component, INVENTORY, place, merged_services
+@@@FILE hybrid/lag_control.py
+"""Delay-limited correction: where tidal_sync's model applies exactly. A classical controller cancels a drifting parameter (e.g. a qubit frequency offset) using a readout of the residual that arrives LAG cycles late:
+    d(residual)/dt = -k * residual(t - LAG).  Stable only if k*LAG < pi/2; no overshoot only if k*LAG <= 1/e. SIMULATION/ANALYSIS ONLY: this checks the rule, it does not use real qubit data.
+Run: python -m hybrid.lag_control"""
+import math
+from .tidal_sync import TidalSync, safe_gain, SMOOTH_LIMIT, STABLE_LIMIT
+
+LAG = 2.0     # cycles between a correction and the readout that shows its effect (assumed; this is the same size as our decoder's two-block learning delay)
+
+
+def settle_and_overshoot(k, lag=LAG, tol=0.01, duration=400.0):
+    s = TidalSync(k=k, lag=lag, dt=lag / 200); r = s.run(x0=1.0, target=0.0, duration=duration); h = [abs(v) for v in r.history]; dt = s.dt
+    over = max(0.0, -min(r.history)); idx = next((i for i in range(len(h)) if all(v < tol for v in h[i:])), None)
+    return r.decision, (idx * dt if idx is not None else None), over, s.regime()
+
+
+if __name__ == "__main__":
+    print(f"lag = {LAG} cycles; safe smooth gain k < {safe_gain(LAG):.3f} per cycle; no-runaway limit k*lag < {STABLE_LIMIT:.3f}")
+    print(f"{'k*lag':>7}{'regime':>9}{'decision':>9}{'settle (cycles)':>17}{'overshoot':>11}")
+    for kl in (0.05, 0.15, 0.30, SMOOTH_LIMIT, 0.8, 1.2, 1.5, 1.6, 2.0):
+        d, st, ov, rg = settle_and_overshoot(kl / LAG); print(f"{kl:7.2f}{rg:>9}{d:>9}{('%.0f' % st) if st is not None else 'never':>17}{ov:11.3f}")
+
+
+def tracking(k_lag, lag=1.0, noise=0.5, walk=0.05, step=2.0, T=3000, seed=0):
+    """Closed-loop tracking of a drifting offset (units: deg, time: letters). residual e = drift - correction; correction rate = k * (reading of e from `lag` ago + reading noise).
+    Output: (rms residual in steady drift, letters to recover within 0.25 deg after a step of `step` deg, diverged?)."""
+    import numpy as np
+    g = np.random.default_rng(seed); dt = lag / 20; n = int(T / dt); nl = int(lag / dt); k = k_lag / lag; d = c = 0.0; E = np.zeros(n); step_at = n // 2; hist = [0.0] * (nl + 1)
+    for i in range(n):
+        if i == step_at: d += step
+        d += g.normal(0, walk * math.sqrt(dt)); e = d - c; hist.append(e); old = hist[-nl - 1]; c += k * (old + g.normal(0, noise)) * dt; E[i] = e
+        if abs(e) > 1e6: return float("inf"), None, True
+    rms = float(np.sqrt(np.mean(E[n // 4:step_at - 1] ** 2))); after = np.abs(E[step_at:]); rec = next((j for j in range(len(after)) if (after[j:j + int(5 / dt)] < 0.25).all()), None)
+    return rms, (None if rec is None else rec * dt), False
+
+
+if __name__ == "__main__":
+    print("\nGaze-offset tracking (the Social Link implicit-recalibration job): lag 1 letter, reading noise 0.5 deg, drift 0.05 deg/sqrt(letter), 2 deg step")
+    print(f"{'k*lag':>7}{'rms residual (deg)':>20}{'recover after step (letters)':>30}")
+    for kl in (0.02, 0.05, 0.1, 0.15, 0.37, 0.8, 1.2, 1.5, 1.7):
+        rms, rec, dv = tracking(kl); print(f"{kl:7.2f}{'diverged' if dv else '%.3f' % rms:>20}{'never' if rec is None else '%.0f' % rec:>30}")
+@@@FILE hybrid/orchestrator.py
+"""Hybrid routing prototype. Rule 1: each job goes to the cheapest tier that can meet its deadline. Rule 2: quantum hardware does only what
+needs quantum (state holding, syndrome extraction); decoding, drift tracking, scheduling and the ledger are classical. Rule 3: the brain interface is
+a SUPERVISORY tier (seconds): it approves or selects modes, and can never sit in a real-time path.
+Constants marked (assumed/cited) are inputs to check, not measurements of this system."""
+import enum, time
+import numpy as np
+from decision_core import fit_gate
+from bci_glasses import secure_link
+
+CYCLE_S = 1.1e-6        # surface-code cycle on Google Willow (cited: arXiv 2408.13687)
+BCI_SELECT_S = 0.32     # seconds per brain-interface selection (SIMULATED figure from the 24.68 bps document; unverified)
+RT_DEADLINE_S = 1e-3    # below this a job is real-time classical (assumed)
+SUP_DEADLINE_S = 1.0    # below this a job stays with the classical supervisor (assumed)
+
+
+class Tier(enum.Enum):
+    QUANTUM = "quantum hardware (ns to us)"
+    CLASSICAL_RT = "classical real-time decoder / FPGA (us to ms)"
+    CLASSICAL_SUP = "classical supervisor (ms to s)"
+    HUMAN_BCI = "human via brain interface / gaze (s to minutes)"
+
+
+def route(deadline_s, confidence=None, confidence_cut=None, needs_quantum=False):
+    """Pick the tier for a job. Inputs: deadline_s; confidence and confidence_cut (None = no confidence signal); needs_quantum (True for state
+    holding and syndrome extraction). Output: Tier. The human tier is reachable only for slow, low-confidence jobs."""
+    if needs_quantum: return Tier.QUANTUM
+    if deadline_s < RT_DEADLINE_S: return Tier.CLASSICAL_RT          # never waits for a person, whatever the confidence
+    if deadline_s < SUP_DEADLINE_S: return Tier.CLASSICAL_SUP
+    low = confidence is not None and confidence_cut is not None and confidence < confidence_cut
+    return Tier.HUMAN_BCI if low else Tier.CLASSICAL_SUP
+
+
+class Hybrid:
+    """Shot-level two-tier decoding plus a supervisory mode controlled by SIGNED operator commands."""
+    MODES = ("full", "degraded", "safe")
+    def __init__(self, key, event_cut, ask_timeout_s=30.0):
+        """Inputs: link key bytes; event_cut (shots with at most this many detection events take the fast tier); ask_timeout_s."""
+        self.ver = secure_link.Verifier(key); self.key = key; self.cut = event_cut; self.mode = "full"; self.timeout = ask_timeout_s; self.asked_at = None
+        self.stats = dict(fast=0, matching=0, rejected_cmds=0)
+    def decode(self, n_events, matching_pred):
+        """Input: detection-event count and the matching decoder's logical prediction. Output: (prediction, tier). Fast tier predicts 'no flip'."""
+        if n_events <= self.cut: self.stats["fast"] += 1; return False, Tier.CLASSICAL_RT
+        self.stats["matching"] += 1; return bool(matching_pred), Tier.CLASSICAL_RT
+    def ask_operator(self, now=None):
+        """Raise a request for a human decision. Output: tier that will handle it (HUMAN_BCI) and start the timeout."""
+        self.asked_at = time.time() if now is None else now; return Tier.HUMAN_BCI
+    def operator_reply(self, packet, now=None):
+        """Apply a signed operator command {'cmd':'set_mode','mode':...}. Unsigned, replayed, stale or malformed packets change nothing."""
+        now = time.time() if now is None else now
+        m = self.ver.verify(packet, now=now)
+        if m is None or m.get("cmd") != "set_mode" or m.get("mode") not in self.MODES: self.stats["rejected_cmds"] += 1; return self.mode
+        self.mode = m["mode"]; self.asked_at = None; return self.mode
+    def tick(self, now=None):
+        """Call periodically. If a request has waited longer than the timeout the system falls to the safe mode (never stays on 'full' by default)."""
+        now = time.time() if now is None else now
+        if self.asked_at is not None and now - self.asked_at > self.timeout: self.mode = "safe"; self.asked_at = None
+        return self.mode
+@@@FILE hybrid/placement.py
+"""Component placement across the three systems. Each piece of work is listed once with its deadline and whether it truly needs quantum hardware;
+`place` puts it on the cheapest tier that can meet the deadline, and pieces that two systems both implement are merged into one shared service.
+The inventory comes from the Social Link code, the Data Supplement and the Two-Tier summary. Deadlines marked (assumed) are inputs to check."""
+from dataclasses import dataclass
+from collections import defaultdict
+from .orchestrator import Tier, route
+
+
+@dataclass(frozen=True)
+class Component:
+    name: str; system: str; deadline_s: float; needs_quantum: bool = False; shared: str = ""; note: str = ""
+
+
+INVENTORY = [
+    Component("hold logical state / stabilizer pumping", "quantum", 1e-6, True, note="IP packet: pump is a reset/state-prep primitive (fidelity to an arbitrary state = 0.5), not a memory; use for ancilla reset, hold states only via a code"),
+    Component("syndrome extraction", "quantum", 1.1e-6, True),
+    Component("matching decode", "quantum", 1e-4, shared="decision_core.gate"),
+    Component("qubit drift detection", "quantum", 0.1, shared="decision_core.drift"),
+    Component("vote on check-measurement records across threads", "quantum", 1e-6, note="the extra readout is quantum hardware; the vote is classical"),
+    Component("online learning of edge weights and re-weighting", "quantum", 0.05, shared="decision_core.drift", note="acts on partial evidence and keeps refining"),
+    Component("120 Hz flicker rendering", "brain", 8.3e-3, note="display frame period"),
+    Component("EEG window decode (filter-bank TRCA)", "brain", 0.3, shared="decision_core.gate"),
+    Component("gaze drift / slip detection", "brain", 0.1, shared="decision_core.drift"),
+    Component("mode ladder with hysteresis", "quantum", 5.0, shared="decision_core.ladder"),
+    Component("calibration-only threshold fitting", "brain", 600.0, shared="decision_core.fit"),
+    Component("calibration-only threshold fitting", "quantum", 600.0, shared="decision_core.fit"),
+    Component("signed commands and replay protection", "brain", 1.0, shared="secure_link"),
+    Component("signed commands and replay protection", "quantum", 1.0, shared="secure_link"),
+    Component("clock offset and photodiode timing", "brain", 1.0, shared="timing"),
+    Component("refit EEG templates from confirmed picks (learn and fix)", "brain", 5.0, shared="decision_core.drift", note="user confirm/reject is the label source; unsupervised pseudo-labels did not help"),
+    Component("causal windows for EEG decoding", "brain", 0.3, shared="decision_core.gate"),
+    Component("lag-safe correction gain (tidal_sync: k*lag < 1/e)", "quantum", 1.0, shared="decision_core.drift", note="analysis only; keeps delayed-readout correction loops from ringing or running away"),
+    Component("lag-safe correction gain (tidal_sync: k*lag < 1/e)", "brain", 1.0, shared="decision_core.drift", note="same rule for gaze-drift correction fed by late tracker data"),
+    Component("hardware plug-in adapter and conformance check", "both", 1.0, shared="plugin", note="any device connects through hybrid/plugin.py; conformance() must pass before its numbers count"),
+    Component("reserved rule slot, dormant until a connected device answers a live signed challenge", "both", 5.0, shared="secure_link", note="hybrid/rules.py; no software, config or update switch can wake it; expires when the device goes quiet"),
+    Component("claims ledger (status plus script hash)", "both", 3600.0, shared="ledger"),
+    Component("approve or choose a mode when unsure", "both", 30.0, shared="operator", note="needs a person"),
+]
+
+
+def place(components=INVENTORY, confidence=0.0, confidence_cut=0.5):
+    """Output: {(system, name): Tier}. Jobs over 1 s that are marked as needing a person and have low confidence go to HUMAN_BCI."""
+    out = {}
+    for c in components:
+        conf, cut = (confidence, confidence_cut) if c.shared == "operator" else (None, None)
+        d = max(c.deadline_s, 1.0) if c.shared == "operator" else c.deadline_s
+        out[(c.system, c.name)] = route(d, conf, cut, c.needs_quantum)
+    return out
+
+
+def merged_services(components=INVENTORY):
+    """Output: {service: [(system, name), ...]} for pieces implemented by more than one system, i.e. the code that collapses into one copy."""
+    g = defaultdict(list)
+    for c in components:
+        if c.shared: g[c.shared].append((c.system, c.name))
+    return {k: v for k, v in g.items() if len({s for s, _ in v}) > 1}
+
+
+def audit(components=INVENTORY):
+    """What stays on quantum hardware and what was moved off it. Output: dict(remains_on_quantum=[names], moved_off_quantum=[(system, name, tier)]).
+    A job stays only if needs_quantum is True; anything that originated on the quantum side but can run classically is listed as moved."""
+    p = place(components)
+    stay = sorted({c.name for c in components if p[(c.system, c.name)] is Tier.QUANTUM})
+    moved = [(c.system, c.name, p[(c.system, c.name)].name) for c in components if c.system == "quantum" and p[(c.system, c.name)] is not Tier.QUANTUM]
+    return dict(remains_on_quantum=stay, moved_off_quantum=moved)
+@@@FILE hybrid/plugin.py
+"""Hardware plug-in layer. SIMULATION/INTERFACE ONLY: nothing here talks to a real device until someone writes an adapter for it.
+Idea: the controller and decoder never import a specific machine. Any hardware (cat qubits, transmons, ions, a lab's recorded runs) plugs in by implementing HardwareAdapter:
+  circuit()  -> a stim.Circuit that describes the code the hardware runs (detectors + one logical observable); it is used to build the matching graph
+  run(shots, seed) -> Batch(measurements, observables, readings)   measurements: bool (shots, n_meas) in the circuit's measurement order
+                                                              observables:  bool (shots, n_obs) true logical flips, or None if unknown (then no error rate is reported)
+                                                              readings:     float (shots, n_meas) analog values with +1 for outcome 0 and -1 for outcome 1, or None if the device gives only bits
+  info() -> dict  free-form facts (name, qubit count, cycle time, noise figures) that get printed in reports
+Built-ins: StimAdapter (any noisy Stim circuit), ReplayAdapter (recorded data in an .npz file plus a .stim circuit file). conformance() checks any adapter; evaluate() decodes it.
+Today evaluate() runs the plain matching decoder on any adapter; the analog-weight, adaptive and tier-controller paths still run only on the built-in circuits (hybrid/real5.py) and need these hooks extended.
+Run the demo: python -m hybrid.plugin"""
+import os, sys, json, tempfile
+from dataclasses import dataclass
+import numpy as np, stim, pymatching
+
+
+@dataclass
+class Batch:
+    measurements: np.ndarray
+    observables: "np.ndarray | None" = None
+    readings: "np.ndarray | None" = None
+
+
+class HardwareAdapter:
+    name = "adapter"
+
+    def circuit(self) -> stim.Circuit: raise NotImplementedError
+    def run(self, shots: int, seed: int) -> Batch: raise NotImplementedError
+    def info(self) -> dict: return {"name": self.name}
+
+
+class StimAdapter(HardwareAdapter):
+    """Any noisy Stim circuit acts as a device. Analog readings (optional) add Gaussian noise of width sigma to the +1/-1 outcomes."""
+    def __init__(self, circ, name="stim", sigma=None): self._c, self.name, self.sigma = circ, name, sigma
+    def circuit(self): return self._c
+
+    def run(self, shots, seed):
+        meas = self._c.compile_sampler(seed=seed).sample(shots)
+        det, o = self._c.compile_m2d_converter().convert(measurements=meas, separate_observables=True)
+        rd = None
+        if self.sigma:
+            rd = (1 - 2 * meas.astype(float)) + np.random.default_rng(seed).normal(0, self.sigma, meas.shape)
+        return Batch(meas.astype(bool), o.astype(bool), rd)
+
+    def info(self): return {"name": self.name, "qubits": self._c.num_qubits, "measurements": self._c.num_measurements, "analog_sigma": self.sigma}
+
+
+class ReplayAdapter(HardwareAdapter):
+    """Recorded data: <stem>.stim (the code's circuit) and <stem>.npz with arrays measurements (bool), observables (bool, optional), readings (float, optional)."""
+    def __init__(self, stem, name="replay"):
+        self.name = name; self._c = stim.Circuit(open(stem + ".stim").read()); z = np.load(stem + ".npz"); self._z = {k: z[k] for k in z.files}
+
+    def circuit(self): return self._c
+
+    def run(self, shots, seed):
+        n = min(shots, len(self._z["measurements"])); g = lambda k: self._z[k][:n] if k in self._z else None
+        return Batch(g("measurements").astype(bool), None if g("observables") is None else g("observables").astype(bool), g("readings"))
+
+    def info(self): return {"name": self.name, "recorded_shots": int(len(self._z["measurements"]))}
+
+
+def save_recording(adapter, stem, shots, seed=1):
+    """Write what an adapter produces to <stem>.stim + <stem>.npz so anyone can replay it later (the same format a lab would export)."""
+    b = adapter.run(shots, seed); open(stem + ".stim", "w").write(str(adapter.circuit()))
+    arrays = {"measurements": b.measurements}
+    if b.observables is not None: arrays["observables"] = b.observables
+    if b.readings is not None: arrays["readings"] = b.readings
+    np.savez(stem + ".npz", **arrays)
+
+
+def conformance(adapter, shots=2000, seed=1):
+    """Checks every adapter must pass before its numbers mean anything. Returns [(check, ok, detail)]."""
+    res = []; add = lambda c, ok, d="": res.append((c, bool(ok), str(d)))
+    c = adapter.circuit(); add("circuit has detectors", c.num_detectors > 0, c.num_detectors); add("circuit has a logical observable", c.num_observables >= 1, c.num_observables)
+    b = adapter.run(shots, seed); n = len(b.measurements)
+    add("measurements shape matches circuit", b.measurements.shape[1] == c.num_measurements, b.measurements.shape); add("measurements are boolean", b.measurements.dtype == bool)
+    if b.observables is not None: add("observables shape", b.observables.shape == (n, c.num_observables), b.observables.shape)
+    if b.readings is not None:
+        add("readings shape and finite", b.readings.shape == b.measurements.shape and bool(np.isfinite(b.readings).all()))
+        add("readings agree with bits (sign)", float(((b.readings < 0) == b.measurements).mean()) > 0.9, round(float(((b.readings < 0) == b.measurements).mean()), 3))
+    b2 = adapter.run(shots, seed); add("same seed gives same data (repeatable)", np.array_equal(b.measurements, b2.measurements))
+    return res
+
+
+def evaluate(adapter, shots=20000, seed=1):
+    """Plain matching decode on the circuit's own detector error model. Logical errors are counted only if the adapter knows the true observable."""
+    c = adapter.circuit(); b = adapter.run(shots, seed); dem = c.detector_error_model(decompose_errors=True, approximate_disjoint_errors=True)
+    det, obs = c.compile_m2d_converter().convert(measurements=b.measurements, separate_observables=True)
+    pred = pymatching.Matching.from_detector_error_model(dem).decode_batch(det)
+    out = {"adapter": adapter.info(), "shots": int(len(det)), "detection_event_rate": float(det.mean())}
+    if b.observables is not None: out["logical_errors"] = int((pred[:, 0] != b.observables[:, 0]).sum()); out["logical_error_rate"] = out["logical_errors"] / len(det)
+    return out
+
+
+if __name__ == "__main__":
+    base = stim.Circuit.generated("repetition_code:memory", distance=5, rounds=5, before_round_data_depolarization=0.03, before_measure_flip_probability=0.02)
+    live = StimAdapter(base, "demo-simulated-device", sigma=0.5); print("conformance (simulated device):"); ok = True
+    for chk, k, d in conformance(live): print(f"  {'PASS' if k else 'FAIL'}  {chk} {d}"); ok &= k
+    r1 = evaluate(live, 20000, 3); print("evaluate:", json.dumps(r1))
+    with tempfile.TemporaryDirectory() as t:
+        stem = os.path.join(t, "recording"); save_recording(live, stem, 20000, 3); rp = ReplayAdapter(stem, "demo-replayed-recording")
+        print("conformance (replayed recording):")
+        for chk, k, d in conformance(rp, 2000, 3): print(f"  {'PASS' if k else 'FAIL'}  {chk} {d}"); ok &= k
+        r2 = evaluate(rp, 20000, 3); print("evaluate:", json.dumps(r2))
+        same = r1["logical_errors"] == r2["logical_errors"]; print("replayed recording gives the same logical errors:", same); ok &= same
+    print("PLUGIN DEMO", "PASS" if ok else "FAIL"); sys.exit(0 if ok else 1)
+@@@FILE hybrid/real5.py
+"""Realistic 5-qubit circuit (3 data + 2 check qubits, repetition code over the dominant error), SIMULATION ONLY but circuit-level, not the phenomenological toy.
+Noise (all per operation, biased: dominant X-type probability P, other Z-type probability P/ETA): every CNOT gets a two-qubit biased Pauli channel (IX, XI, XX share P; IZ, ZI, ZZ share P/ETA),
+every data qubit idles with biased noise once per round, each check reading is analog Gaussian (sigma 0.54), the final data readout is analog too (same sigma), rounds R=5. Checks are the circuit's own Stim detectors, decoded by MWPM
+on the circuit's detector error model. Phase-flip failures (Z-type, invisible to this code) are computed per shot as the parity of Z-type events that reach a data qubit (any one flips the logical phase). Arms: hard, soft (per-shot analog weights),
+soft_x2 (two analog readings per check, sigma/sqrt2; ASSUMES the second reading adds no gate noise). LEAKAGE: a data qubit leaks with probability PL per round, stays leaked, and randomizes its checks and final readout from then on; the decoder is blind to it
+(variants per leak position are simulated once and mixed by PL). Run: python -m hybrid.real5 [shots] [eta]"""
+import sys, json, math, numpy as np, stim, pymatching
+from scipy.stats import norm
+from . import soft_surface as S
+from .stack import soft_decode
+
+import os
+D, R, SIGMA = int(os.environ.get("REAL5_D", "3")), 5, 0.54
+CODE = os.environ.get("REAL5_CODE", "rep")                      # rep | surface_z | surface_x (CSS rotated surface code, same noise)
+P = float(os.environ.get("REAL5_P", "0.002"))                 # dominant error per CNOT and per data idle per round
+def _arg(i, cast, default):
+    try: return cast(sys.argv[i])
+    except (IndexError, ValueError): return default
+
+
+SHOTS = _arg(1, int, 100_000); ETA = _arg(2, float, 1000.0); NV = int(os.environ.get("REAL5_NV", "3000"))
+DATA = list(range(0, 2 * D - 1, 2))
+
+
+def to_xzzx(base):
+    """Turn the CSS rotated surface code into the XZZX code by Hadamard-conjugating one colour of the data-qubit checkerboard (detectors and observable stay valid)."""
+    co = base.get_final_qubit_coordinates(); data = sorted({t.value for ins in base.flattened() if ins.name in ("M", "MX") for t in ins.targets_copy()})
+    c1 = {q for q in data if (int(co[q][0]) // 2 + int(co[q][1]) // 2) % 2 == 1}; out = stim.Circuit()
+    for ins in base.flattened():
+        tg = [t.value for t in ins.targets_copy()] if ins.name not in ("DETECTOR", "OBSERVABLE_INCLUDE", "SHIFT_COORDS", "QUBIT_COORDS", "TICK") else None
+        if ins.name in ("M", "MX") : h = [q for q in tg if q in c1]; (out.append("H", h) if h else None); out.append(ins)
+        elif ins.name in ("R", "RX"): out.append(ins); h = [q for q in tg if q in c1]; (out.append("H", h) if h else None)
+        elif ins.name == "CX":
+            for i in range(0, len(tg), 2):
+                c, t = tg[i], tg[i + 1]
+                if c in c1: out.append("XCX", [c, t])
+                elif t in c1: out.append("CZ", [c, t])
+                else: out.append("CX", [c, t])
+        else: out.append(ins)
+    return out
+
+
+CORR = float(os.environ.get("REAL5_CORR", "0"))                 # correlated X error on each neighbouring data pair per round (the decoder is NOT told)
+
+
+def build(pm_dem, leak=None, sample=False, pm_data=0.0, faulty=None, x_fault=0.08, corr=0.0):
+    base = (stim.Circuit.generated("repetition_code:memory", distance=D, rounds=R, before_measure_flip_probability=pm_dem) if CODE == "rep" else
+            stim.Circuit.generated("surface_code:rotated_memory_" + CODE[-1], distance=D, rounds=R, before_measure_flip_probability=pm_dem) if not CODE.startswith("xzzx") else stim.Circuit()); out = stim.Circuit()
+    if CODE.startswith("xzzx"): base = to_xzzx(stim.Circuit.generated("surface_code:rotated_memory_" + CODE[-1], distance=D, rounds=R, before_measure_flip_probability=pm_dem))
+    rnd = 0; pz = P / ETA / 3
+    co = base.get_final_qubit_coordinates(); PAIRS = []
+    _d = sorted({t.value for ins in base.flattened() if ins.name in ("M", "MX") for t in ins.targets_copy()})
+    if CODE == "rep": PAIRS = list(zip(_d[:-1], _d[1:]))
+    else:
+        for i_, a_ in enumerate(_d):
+            for b_ in _d[i_ + 1:]:
+                if abs(co[a_][0] - co[b_][0]) + abs(co[a_][1] - co[b_][1]) == 2: PAIRS.append((a_, b_))
+    for ins in base.flattened():
+        if ins.name in ("M", "MX") and sample and pm_data > 0: out.append("X_ERROR", ins.targets_copy(), pm_data)
+        out.append(ins)
+        if ins.name in ("CX", "XCX", "CZ"):
+            tg = [t.value for t in ins.targets_copy()]; pr = [0.0] * 15; names = "IX IY IZ XI XX XY XZ YI YX YY YZ ZI ZX ZY ZZ".split()
+            for nm in ("IX", "XI", "XX"): pr[names.index(nm)] = P / 3
+            for nm in ("IZ", "ZI", "ZZ"): pr[names.index(nm)] = pz
+            out.append("PAULI_CHANNEL_2", tg, pr)
+        if ins.name == "MR":
+            out.append("PAULI_CHANNEL_1", _d, [P, 0.0, P / ETA])        # idle noise on the code's real data qubits (read from the circuit)
+            if corr > 0:
+                for a_, b_ in PAIRS: out.append("CORRELATED_ERROR", [stim.target_x(a_), stim.target_x(b_)], corr)
+            if faulty: out.append("X_ERROR", faulty, x_fault)
+            if leak is not None and rnd >= leak[1]: out.append("X_ERROR", [leak[0]], 0.5)
+            rnd += 1
+    return out
+
+
+def phase_floor():
+    if CODE != "rep": return 0.0                  # surface code: the other error type is measured by running the other basis
+    q_idle = P / ETA; q_cx = 2 * P / (3 * ETA); n_idle = D * R; n_cx = 2 * (D - 1) * R
+    return 0.5 * (1 - (1 - 2 * q_idle) ** n_idle * (1 - 2 * q_cx) ** n_cx)
+
+
+def prep(sig):
+    pm = float(norm.sf(1 / sig)); dem = build(pm).detector_error_model(decompose_errors=True, approximate_disjoint_errors=True); dem0 = build(0.0).detector_error_model(decompose_errors=True, approximate_disjoint_errors=True)
+    mh = pymatching.Matching.from_detector_error_model(dem); mg = pymatching.Matching.from_detector_error_model(dem0); clean = build(0.0); clean_nf = build(0.0)
+    anc = list(range(clean_nf.num_measurements))          # every measurement is analog: check readings and the final data readout
+    conv = clean_nf.compile_m2d_converter(); nm_ = clean_nf.num_measurements; eye = np.zeros((len(anc), nm_), bool); eye[np.arange(len(anc)), anc] = True
+    dets, _ = conv.convert(measurements=eye, separate_observables=True); rows = [tuple(np.where(r)[0]) for r in dets]; th, tg = S.edge_table(mh), S.edge_table(mg); edges = []
+    for a, r in zip(anc, rows):
+        k = (r[0], r[1]) if len(r) == 2 else (r[0], -1); k = k if k in th else (k[1], k[0]) if (k[1], k[0]) in th else k
+        edges.append((a, k, th[k][0], tg.get(k, (None, 1e-9))[1]))
+    return pm, dem, mh, clean_nf, conv, anc, edges
+
+
+def arms(leak, n, seed):
+    out = {}
+    for name, sig in (("hard", SIGMA), ("soft", SIGMA), ("soft_x2", SIGMA / math.sqrt(2))):
+        pm, dem, mh, clean_nf, conv, anc, edges = prep(sig); c = build(0.0, leak=leak, corr=CORR)
+        rng = np.random.default_rng(seed); m = c.compile_sampler(seed=seed).sample(n); x = 1 - 2 * m.astype(float); x[:, anc] += rng.normal(0, sig, (n, len(anc)))
+        det, o = conv.convert(measurements=(x < 0), separate_observables=True); y = o[:, 0]
+        if name == "hard": out[name] = int((mh.decode_batch(det)[:, 0] != y).sum())
+        else: out[name] = soft_decode(pymatching.Matching.from_detector_error_model(dem), edges, [e[3] for e in edges], x, det, y, sig, pm)
+    return out
+
+
+if __name__ == "__main__":
+    base = arms(None, SHOTS, 1); floor = phase_floor(); res = dict(eta=ETA, P=P, shots=SHOTS, qubits=2 * D - 1, bit_flip_errors=base, bit_flip_rate={k: v / SHOTS for k, v in base.items()}, phase_floor=floor)
+    var = {}
+    dq = sorted({t.value for ins in build(0.0).flattened() if ins.name in ("M", "MX") for t in ins.targets_copy()})          # real data qubits of this code
+    leak_pos = [] if os.environ.get("REAL5_NOLEAK") else [(q, t) for q in dq for t in range(R)]
+    if os.environ.get("REAL5_LEAKN") and leak_pos: rr = np.random.default_rng(7); leak_pos = [leak_pos[i] for i in rr.choice(len(leak_pos), min(int(os.environ["REAL5_LEAKN"]), len(leak_pos)), replace=False)]
+    for q, t in leak_pos:
+        r = arms((q, t), NV, 100 + q * 10 + t); var[(q, t)] = {k: v / NV for k, v in r.items()}
+    res["leak_variant_mean_rate"] = {k: (float(np.mean([v[k] for v in var.values()])) if var else 0.0) for k in ("hard", "soft", "soft_x2")}
+    for pl in (0.0, 1e-4, 1e-3, 1e-2):
+        pany = 1 - (1 - pl) ** (len(dq) * R); tot = {k: (1 - pany) * res["bit_flip_rate"][k] + pany * res["leak_variant_mean_rate"][k] + floor for k in ("hard", "soft", "soft_x2")}; res[f"total_rate_leak_{pl:g}"] = tot
+    print(json.dumps(res, indent=1)); json.dump(res, open(f"real5_results_{CODE}_d{D}_eta{int(ETA)}_P{P:g}{'_C%g' % CORR if CORR else ''}.json", "w"), indent=1)
+@@@FILE hybrid/rules.py
+"""Dormant rule that only a connected device can switch on. SIMULATION/INTERFACE ONLY.
+Idea: the system has N rules that always run (the first ten, say) plus reserved slots (the 11th, ...) that sit dormant. A reserved rule has NO switch that software, a config file or an update can flip.
+It turns on only while a live device answers a fresh challenge: the controller sends a one-time random nonce, the device returns HMAC(device_key, nonce), the controller checks it against the key registered for that device,
+and the device must also pass the plug-in conformance checks. The proof expires after `ttl` seconds, so unplugging (or going silent) puts the rule back to sleep on its own.
+Honest limit: software cannot prove metal is attached. This proves possession of the device key plus a live answer right now. A stolen key can imitate the device; keep keys inside the device's own hardware.
+Run the demo: python -m hybrid.rules"""
+import hmac, hashlib, os, time, sys
+from dataclasses import dataclass, field
+from .plugin import conformance
+
+
+def sign(key: bytes, nonce: bytes) -> str:
+    """What a device computes to answer a challenge (the device side; the key never leaves the device)."""
+    return hmac.new(key, nonce, hashlib.sha256).hexdigest()
+
+
+@dataclass
+class Rule:
+    slot: int
+    name: str
+    fn: object                      # callable(state) -> action dict
+    reserved: bool = False          # reserved rules are dormant until a device attaches
+    device_id: str = None           # which registered device may wake it
+
+
+class RuleBook:
+    def __init__(self, ttl=5.0, clock=time.monotonic):
+        self.rules = []; self._keys = {}; self._proof = {}; self._used = set(); self.ttl = ttl; self.clock = clock
+
+    def add(self, rule: Rule): self.rules.append(rule); self.rules.sort(key=lambda r: r.slot); return rule
+    def register_device(self, device_id: str, key: bytes): self._keys[device_id] = key       # done once at provisioning, not by the running system
+
+    def challenge(self) -> bytes: return os.urandom(16)
+
+    def attach(self, adapter, nonce: bytes, response: str):
+        """The ONLY way a reserved rule wakes up. Returns (ok, reason)."""
+        did = getattr(adapter, "device_id", None)
+        if did not in self._keys: return False, "unknown device"
+        if nonce in self._used: return False, "challenge already used (replay)"
+        self._used.add(nonce)
+        if not hmac.compare_digest(sign(self._keys[did], nonce), response or ""): return False, "bad response"
+        bad = [c for c, ok, _ in conformance(adapter, 500, 1) if not ok]
+        if bad: return False, "failed conformance: " + ", ".join(bad)
+        self._proof[did] = self.clock(); return True, "attached"
+
+    def connected(self, device_id) -> bool:
+        t = self._proof.get(device_id); return t is not None and self.clock() - t <= self.ttl
+
+    def active(self):
+        """Rules that run right now: all normal rules, plus reserved rules whose device proof is still fresh."""
+        return [r for r in self.rules if not r.reserved or self.connected(r.device_id)]
+
+    def run(self, state):
+        return [(r.slot, r.name, r.fn(state)) for r in self.active()]
+
+
+if __name__ == "__main__":
+    import stim
+    from .plugin import StimAdapter
+    KEY = os.urandom(32); fake = [0.0]
+    book = RuleBook(ttl=5.0, clock=lambda: fake[0]); book.register_device("sim-dev-1", KEY)
+    for i in range(1, 11): book.add(Rule(i, f"rule {i}", lambda s, i=i: {"ok": i}))
+    book.add(Rule(11, "extended rule (device-specific)", lambda s: {"uses": "device readings"}, reserved=True, device_id="sim-dev-1"))
+    show = lambda tag: print(f"{tag:42} active rules: {len(book.active())}  slots: {[r.slot for r in book.active()][-2:]}")
+    show("start (nothing plugged in)")
+    dev = StimAdapter(stim.Circuit.generated("repetition_code:memory", distance=3, rounds=3, before_round_data_depolarization=0.02, before_measure_flip_probability=0.01), "sim-dev", 0.5); dev.device_id = "sim-dev-1"
+    n = book.challenge(); print("wrong key:", book.attach(dev, n, sign(b"x" * 32, n))); show("after a wrong answer")
+    book.rules[-1].reserved = True; show("after editing the rule (software update)")
+    n = book.challenge(); ok = book.attach(dev, n, sign(KEY, n)); print("device answers:", ok); show("device connected")
+    print("replay of the same answer:", book.attach(dev, n, sign(KEY, n))); fake[0] = 6.0; show("6 s later with no new proof")
+    n = book.challenge(); book.attach(dev, n, sign(KEY, n)); show("device answers again"); sys.exit(0 if ok[0] else 1)
+@@@FILE hybrid/soft_surface.py
+"""Soft readout on the circuit-level rotated surface code (Stim), SIMULATION ONLY. Distance 5, 5 rounds, gate/data depolarising noise P_G. Each ancilla reading is analog: x = (+1 or -1) + Gaussian(SIGMA)
+(assumed Gaussian; data-qubit final readouts are left clean). Hard decoder: rounds x to a bit, uses the DEM with a uniform readout-flip probability Q(1/SIGMA). Soft decoder: same graph, but each
+time-like edge combines the gate-noise probability with THIS reading's own error probability 1/(1+exp(2|x|/SIGMA^2)). Detection events come from the hard bits via Stim's measurement-to-detector converter.
+Run: python -m hybrid.soft_surface [shots]"""
+import sys, json, math, numpy as np, stim, pymatching
+from scipy.stats import norm
+
+D, R, P_G, SIGMA = 5, 5, 0.003, 0.54
+
+
+def circ(pm): return stim.Circuit.generated("surface_code:rotated_memory_z", distance=D, rounds=R, after_clifford_depolarization=P_G, before_round_data_depolarization=P_G, before_measure_flip_probability=pm, after_reset_flip_probability=0)
+
+
+def edge_table(m): return {(u, -1 if v is None else v): (a["fault_ids"], a["error_probability"]) for u, v, a in m.edges()}
+
+
+def setup():
+    pm = float(norm.sf(1 / SIGMA)); ch = circ(pm); cg = circ(0.0); clean = circ(0.0)
+    mh = pymatching.Matching.from_detector_error_model(ch.detector_error_model(decompose_errors=True)); mg = pymatching.Matching.from_detector_error_model(cg.detector_error_model(decompose_errors=True))
+    anc = [i for i, inst in enumerate([t for ins in clean.flattened() if ins.name in ("M", "MR") for t in [ins.name] * len(ins.targets_copy())]) if inst == "MR"]
+    conv = clean.compile_m2d_converter(); nm = clean.num_measurements; eye = np.zeros((len(anc), nm), bool); eye[np.arange(len(anc)), anc] = True
+    dets, _ = conv.convert(measurements=eye, separate_observables=True); rows = [tuple(np.where(r)[0]) for r in dets]
+    th, tg = edge_table(mh), edge_table(mg); edges = []
+    for a, r in zip(anc, rows):
+        k = (r[0], r[1]) if len(r) == 2 else (r[0], -1); k = k if k in th else (k[1], k[0]) if (k[1], k[0]) in th else k
+        if k not in th: return None
+        edges.append((a, k, th[k][0], tg.get(k, (None, 1e-9))[1]))
+    return pm, clean, conv, mh, edges, anc
+
+
+def run(shots, seed=1, control=False):
+    pm, clean, conv, mh, edges, anc = setup(); rng = np.random.default_rng(seed); m = clean.compile_sampler(seed=seed).sample(shots); nm = m.shape[1]
+    x = (1 - 2 * m.astype(float)); x[:, anc] += rng.normal(0, SIGMA, (shots, len(anc))); hard = x < 0
+    det, obs = conv.convert(measurements=hard, separate_observables=True); y = obs[:, 0]
+    eh = int((mh.decode_batch(det)[:, 0] != y).sum()); ms = pymatching.Matching.from_detector_error_model(circ(pm).detector_error_model(decompose_errors=True)); es = 0
+    for s in range(shots):
+        for a, k, fid, pg in edges:
+            pr = pm if control else 1 / (1 + math.exp(min(2 * abs(x[s, a]) / SIGMA ** 2, 60))); p = min(max(pg * (1 - pr) + pr * (1 - pg), 1e-9), 0.4999); w = math.log((1 - p) / p)
+            if k[1] == -1: ms.add_boundary_edge(k[0], fault_ids=fid, weight=w, error_probability=p, merge_strategy="replace")
+            else: ms.add_edge(k[0], k[1], fault_ids=fid, weight=w, error_probability=p, merge_strategy="replace")
+        es += int(ms.decode(det[s])[0] != y[s])
+    return dict(shots=shots, hard=eh, soft=es, p_read_wrong=pm)
+
+
+if __name__ == "__main__":
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else 30000; r = run(n); c = run(n, control=True); r["control_same_weights_as_hard"] = c["soft"]; print(r); print(f"hard {r['hard']}  soft {r['soft']}  ({r['hard'] / max(r['soft'], 1):.2f}x fewer) of {n} shots; hard reading wrong {r['p_read_wrong']:.1%}")
+    json.dump(r, open("soft_surface_results.json", "w"), indent=1)
+@@@FILE hybrid/stack.py
+"""Stacking the confirmed gains on the circuit-level surface code (distance 5, 5 rounds, 0.3% gate noise, assumed-Gaussian analog readout, 3.2% of hard readings wrong): a quiet stretch then a stretch with
+three faulty data qubits. Arms: hard_nominal (regular), soft_nominal (analog readout), hard_relearn (re-estimate weights from the last two blocks), soft_relearn (both), soft_relearn_x2 (both, plus two
+independent analog readings per check averaged = 'threads'; ASSUMES the second reading adds no gate noise). Same samples for all arms except x2, which draws its own readout noise. SIMULATION ONLY.
+After the v7.0 floor fix (learned edge probabilities never below calibration) the relearn rows are sound. Run: python -m hybrid.stack [blocks_quiet blocks_fault]"""
+import sys, json, math, numpy as np, pymatching
+from decision_core.adaptive import estimate_matching
+from .twotier_test import add_faults
+from . import soft_surface as S
+
+BLOCK, X_FAULT = 10_000, 0.08
+
+
+def soft_decode(model, edges, pgs, x, det, y, sigma, pm_base, corr=False):
+    errs = 0
+    for s in range(len(y)):
+        for (a, k, fid, _), pg in zip(edges, pgs):
+            pr = 1 / (1 + math.exp(min(2 * abs(x[s, a]) / sigma ** 2, 60))); p = min(max(pg * (1 - pr) + pr * (1 - pg), 1e-9), 0.4999); w = math.log((1 - p) / p)
+            if k[1] == -1: model.add_boundary_edge(k[0], fault_ids=fid, weight=w, error_probability=p, merge_strategy="replace")
+            else: model.add_edge(k[0], k[1], fault_ids=fid, weight=w, error_probability=p, merge_strategy="replace")
+        errs += int(model.decode(det[s], enable_correlations=corr)[0] != y[s])
+    return errs
+
+
+def run(nq=4, nf=4, seed=1, nfault=3, only_hard=False, soft_arms=("soft_nominal", "soft_relearn", "soft_relearn_x2")):
+    pm, clean, conv, mh, edges, anc = S.setup(); fq = S.circ(0.0); data = sorted({t.value for inst in fq.flattened() if inst.name == "M" for t in inst.targets_copy()})[-S.D * S.D:]
+    faulty = data[::max(1, len(data) // max(nfault, 1))][:nfault]; rng = np.random.default_rng(seed); res = {k: {"quiet": 0, "fault": 0} for k in ("hard_nominal", "soft_nominal", "hard_relearn", "soft_relearn", "soft_relearn_x2")}
+    sig2 = S.SIGMA / math.sqrt(2); pm2 = float(S.norm.sf(1 / sig2)); dets, ys, xs, xs2, regs = [], [], [], [], []
+    for r, nb in (("quiet", nq), ("fault", nf)):
+        c = clean if r == "quiet" else add_faults(clean, faulty, X_FAULT); m = c.compile_sampler(seed=seed * 10 + (r == "fault")).sample(nb * BLOCK); x = 1 - 2 * m.astype(float); x2 = x.copy()
+        x[:, anc] += rng.normal(0, S.SIGMA, (len(m), len(anc))); x2[:, anc] += rng.normal(0, sig2, (len(m), len(anc))); d, o = conv.convert(measurements=(x < 0), separate_observables=True)
+        xs.append(x); xs2.append(x2); dets.append(d); ys.append(o[:, 0]); regs += [r] * nb
+    det, y, x, x2 = np.vstack(dets), np.concatenate(ys), np.vstack(xs), np.vstack(xs2); d2 = conv.convert(measurements=(x2 < 0), separate_observables=True)[0]; tn = S.edge_table(mh)
+    for b, r in enumerate(regs):
+        s = slice(b * BLOCK, (b + 1) * BLOCK); res["hard_nominal"][r] += int((mh.decode_batch(det[s])[:, 0] != y[s]).sum())
+        if only_hard:
+            if b >= 2: est = estimate_matching(mh, det[(b - 2) * BLOCK:b * BLOCK]); res["hard_relearn"][r] += int((est.decode_batch(det[s])[:, 0] != y[s]).sum())
+            else: res["hard_relearn"][r] += res["hard_nominal"][r] * 0 + int((mh.decode_batch(det[s])[:, 0] != y[s]).sum())
+            continue
+        if b == 0: pg0 = [S.edge_table(pymatching.Matching.from_detector_error_model(S.circ(0.0).detector_error_model(decompose_errors=True))).get(k, (None, 1e-9))[1] for _, k, _, _ in edges]
+        sn = soft_decode(pymatching.Matching.from_detector_error_model(S.circ(pm).detector_error_model(decompose_errors=True)), edges, pg0, x[s], det[s], y[s], S.SIGMA, pm) if ("soft_nominal" in soft_arms or "soft_relearn" in soft_arms) else 0; res["soft_nominal"][r] += sn
+        if b < 2:                                    # no past data yet: every arm uses its nominal graph
+            res["hard_relearn"][r] += int((mh.decode_batch(det[s])[:, 0] != y[s]).sum()); res["soft_relearn"][r] += sn
+            if "soft_relearn_x2" in soft_arms: res["soft_relearn_x2"][r] += soft_decode(pymatching.Matching.from_detector_error_model(S.circ(pm2).detector_error_model(decompose_errors=True)), edges, pg0, x2[s], d2[s], y[s], sig2, pm2)
+            continue
+        est = estimate_matching(mh, det[(b - 2) * BLOCK:b * BLOCK]); res["hard_relearn"][r] += int((est.decode_batch(det[s])[:, 0] != y[s]).sum()); te = S.edge_table(est)
+        pgs = [min(max((te[k][1] - pm) / (1 - 2 * pm), 1e-9), 0.4999) for _, k, _, _ in edges]; res["soft_relearn"][r] += soft_decode(estimate_matching(mh, det[(b - 2) * BLOCK:b * BLOCK]), edges, pgs, x[s], det[s], y[s], S.SIGMA, pm) if "soft_relearn" in soft_arms else 0
+        est2 = estimate_matching(mh, d2[(b - 2) * BLOCK:b * BLOCK]); te2 = S.edge_table(est2); pgs2 = [min(max((te2[k][1] - pm2) / (1 - 2 * pm2), 1e-9), 0.4999) for _, k, _, _ in edges]
+        if "soft_relearn_x2" in soft_arms: res["soft_relearn_x2"][r] += soft_decode(est2, edges, pgs2, x2[s], d2[s], y[s], sig2, pm2)
+    return res, regs
+
+
+if __name__ == "__main__":
+    nq, nf = (int(sys.argv[1]), int(sys.argv[2])) if len(sys.argv) > 2 else (4, 4); res, regs = run(nq, nf); print(f"{'arm':18}{'quiet':>8}{'fault':>8}{'total':>8}")
+    for k, v in res.items(): print(f"{k:18}{v['quiet']:8d}{v['fault']:8d}{v['quiet'] + v['fault']:8d}")
+    json.dump(res, open("stack_results.json", "w"), indent=1)
+@@@FILE hybrid/tidal_sync.py
+"""
+tidal_sync.py - lagged-feedback synchronizer based on the Earth-Moon tide model.
+
+The physics it borrows:
+    Earth's spin is pulled toward the Moon's orbital rate by a torque that
+    responds to the mismatch with a ~600 s lag. Over time the two lock together
+    (tidal locking).
+
+The general rule (a delay differential equation):
+    dx/dt = -k * (x(t - lag) - target)
+
+What it is for in the hybrid:
+    Any part that has to settle onto a shared value while only seeing that value
+    late - a tier syncing to the shared layer (Akasha), a classical controller
+    correcting a drifting quantum parameter from delayed readout, two tiers
+    agreeing on a clock.
+
+The key fact this model carries (and the reason only the real lag was kept):
+    It settles smoothly when k * lag < 1/e (~0.37),
+    rings but still settles while k * lag < pi/2 (~1.57),
+    and runs away when k * lag >= pi/2.
+    Earth sits deep in the safe zone: its correction time is millions of years
+    and its lag is 10 minutes.
+
+Every run ends in a "black hole decision":
+    HOLD    (white dwarf)   - locked within tolerance; keep the setting
+    NEUTRAL (neutron star)  - still converging or ringing; keep watching
+    CUT     (black hole)    - diverging; drop the setting, put it on the shelf
+"""
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+
+SMOOTH_LIMIT = 1 / math.e      # k*lag below this: no overshoot
+STABLE_LIMIT = math.pi / 2     # k*lag at or above this: runaway
+
+
+@dataclass
+class Result:
+    decision: str              # "HOLD", "NEUTRAL" or "CUT"
+    k: float
+    lag: float
+    k_lag: float
+    final_error: float
+    history: list
+
+
+@dataclass
+class TidalSync:
+    k: float                   # correction strength (1/time)
+    lag: float                 # how late the system sees its own state (time)
+    tolerance: float = 1e-3    # error counted as "locked"
+    dt: float = None           # integration step; default lag/50
+    shelf: list = field(default_factory=list)   # configs that failed, kept for later
+
+    def regime(self) -> str:
+        p = self.k * self.lag
+        if p < SMOOTH_LIMIT:
+            return "smooth"
+        if p < STABLE_LIMIT:
+            return "ringing"
+        return "runaway"
+
+    def run(self, x0: float, target: float, duration: float) -> Result:
+        dt = self.dt or (self.lag / 50 if self.lag > 0 else duration / 1000)
+        steps_lag = max(1, round(self.lag / dt)) if self.lag > 0 else 0
+        buf = deque([x0] * (steps_lag + 1), maxlen=steps_lag + 1)
+        x = x0
+        history = [x]
+        e0 = abs(x0 - target) or 1.0
+        for _ in range(int(duration / dt)):
+            seen = buf[0]                       # the state as seen 'lag' ago
+            x += -self.k * (seen - target) * dt
+            buf.append(x)
+            history.append(x)
+            if not math.isfinite(x) or abs(x - target) > 1e6 * e0:
+                break
+
+        err = abs(history[-1] - target)
+        tail = [abs(h - target) for h in history[-max(10, len(history) // 10):]]
+        if not math.isfinite(err) or tail[-1] > tail[0] * 1.01 and err > e0:
+            decision = "CUT"
+        elif err <= self.tolerance * e0 and max(tail) <= self.tolerance * e0 * 10:
+            decision = "HOLD"
+        else:
+            decision = "NEUTRAL"
+
+        if decision == "CUT":
+            self.shelf.append({"k": self.k, "lag": self.lag, "regime": self.regime()})
+
+        return Result(decision, self.k, self.lag, self.k * self.lag, err, history)
+
+
+def safe_gain(lag: float, smooth: bool = True) -> float:
+    """Largest correction strength that stays safe for a given lag (90% margin)."""
+    limit = SMOOTH_LIMIT if smooth else STABLE_LIMIT
+    return 0.9 * limit / lag
+
+
+if __name__ == "__main__":
+    # Same lag, three strengths: one per end state.
+    for k in (0.2, 1.45, 2.0):
+        s = TidalSync(k=k, lag=1.0)
+        r = s.run(x0=1.0, target=0.0, duration=60)
+        print(f"k*lag={r.k_lag:.2f}  {s.regime():8s} -> {r.decision:7s} "
+              f"final error {r.final_error:.2e}  shelf={s.shelf}")
+
+    print(f"\nsafe smooth gain for lag=1: k < {safe_gain(1.0):.3f}")
+    # Earth check: tidal correction time ~ millions of years vs 600 s lag
+    k_earth = 1 / (4.5e9 * 3.156e7)
+    print(f"Earth k*lag ~ {k_earth * 600:.1e}  (deep in the safe zone)")
+@@@FILE hybrid/tiers.py
+"""Tier controller: pick the smallest safe code from the noise it sees. SIMULATION ONLY, a policy evaluated over MEASURED per-tier error rates (analog single-reading readout, realistic circuit model of hybrid/real5.py), not a new circuit simulation.
+Tiers: 15 qubits = repetition code d=8 (one-sided noise only); 33 qubits = repetition code d=17 (more room against bursts of the dominant error, but a bigger phase-flip floor); 71 qubits = XZZX surface code d=6 (corrects BOTH error types; the cap).
+The controller sees two things: (1) the detection-event rate of the running code, which rises when the dominant error bursts (caught by the early two-step CUSUM, ~500 shots); (2) a canary: a small share of shots run in the other basis, which is the only way to see the phase-flip rate
+(the repetition code cannot see it); a rise is caught after ~5,000 shots (ASSUMED, not simulated). Its estimates are the burst multiple m (dominant error rate vs quiet) and the bias eta. It then picks the tier with the lowest predicted error from the measured table (nearest grid point).
+Evaluated over a schedule of condition segments; compared with fixed 15, 33, 71 and 97 (XZZX d=7). Run: python -m hybrid.tiers"""
+import json, glob, os, math
+
+RESULTS = os.environ.get("RESULTS_DIR", ".")                      # folder holding the real5 result files (default: current folder)
+
+SEG = 100_000                                                     # shots per condition segment
+SCHEDULE = [((1, 1000), 0.78), ((4, 1000), 0.06), ((8, 1000), 0.06), ((1, 10), 0.05), ((8, 10), 0.05)]       # (burst multiple, eta), share of time
+DELAY = {"dominant": 500, "bias": 5000}
+
+
+def floor(d, P, eta, R=5):
+    qi = P / eta; qc = 2 * P / (3 * eta); return 0.5 * (1 - (1 - 2 * qi) ** (d * R) * (1 - 2 * qc) ** (2 * (d - 1) * R))
+
+
+def _load(pat):
+    out = {}
+    for f in glob.glob(pat):
+        r = json.load(open(f)); out[f] = r
+    return out
+
+
+def rep_bitflip(d, P, arm="soft"):
+    names = [f"real5_results_rep_d{d}_eta1000_P{P:g}.json"] + ([f"real5_results_d{d}_eta1000.json"] if P == 0.002 else [])        # new name first, older name as fallback
+    for n in names:
+        n = os.path.join(RESULTS, n)
+        if os.path.exists(n):
+            r = json.load(open(n)); return r["bit_flip_errors"][arm] / r["shots"]
+    return None
+
+
+def xzzx(d, P, eta, arm="soft"):
+    tot = 0.0
+    for b in "zx":
+        n = os.path.join(RESULTS, f"real5_results_xzzx_{b}_d{d}_eta{int(eta)}_P{P:g}.json")
+        if not os.path.exists(n): return None
+        r = json.load(open(n)); tot += r["bit_flip_errors"][arm] / r["shots"]
+    return tot
+
+
+def table(arm="soft"):
+    t = {}
+    for (m, eta), _ in SCHEDULE:
+        P = 0.002 * m
+        for q, d in ((15, 8), (33, 17)):
+            bf = rep_bitflip(d, P, arm)
+            t[(q, m, eta)] = None if bf is None else bf + floor(d, P, eta)
+        t[(71, m, eta)] = xzzx(6, P, eta, arm); t[(97, m, eta)] = xzzx(7, P, eta, arm)
+    return t
+
+
+def choose(t, m, eta, margin=2.0):
+    """Smallest tier whose predicted error is within `margin` of the best one: extra qubits must buy at least a `margin`-fold lower error."""
+    c = {q: t[(q, m, eta)] for q in (15, 33, 71) if t.get((q, m, eta)) is not None}; best = min(c.values()); return min(q for q, v in c.items() if v <= margin * best)
+
+
+def evaluate(t):
+    rows = {}
+    for name, fixed in (("fixed 15", 15), ("fixed 33", 33), ("fixed 71", 71), ("fixed 97", 97), ("tier controller", None)):
+        err = 0.0; qb = 0.0; ok = True
+        for (m, eta), share in SCHEDULE:
+            if fixed is not None:
+                r = t.get((fixed, m, eta))
+                if r is None: ok = False; break
+                err += share * r; qb += share * fixed
+            else:
+                new = choose(t, m, eta); old = 15
+                delay = DELAY["bias"] if eta != 1000 else DELAY["dominant"] if m > 1 else 0; f = min(1.0, delay / SEG)
+                r_old = t[(old, m, eta)]; r_new = t[(new, m, eta)]; err += share * (f * r_old + (1 - f) * r_new); qb += share * (f * old + (1 - f) * new)
+        rows[name] = (err, qb) if ok else None
+    return rows
+
+
+def _j(name):
+    n = os.path.join(RESULTS, name); return json.load(open(n)) if os.path.exists(n) else None
+
+
+def addons(arm="soft", P=0.002, eta=1000, C=0.0005):
+    """Quiet-condition error per shot for each tier with the extras added: leakage (PL per data qubit per round, decoder blind) and correlated pair errors (probability C per neighbouring data pair per round, decoder not told).
+    The same file gives every number; 'n/a' means that run is not in the results folder."""
+    out = {}
+    for q, kind, d in ((15, "rep", 8), (33, "rep", 17), (71, "xzzx", 6), (97, "xzzx", 7)):
+        row = {}
+        for label, pl in (("no extras", None), ("leak 1e-3", "0.001"), ("leak 1e-2", "0.01"), ("correlated", "corr")):
+            tot = 0.0; ok = True
+            for b in (("",) if kind == "rep" else ("z", "x")):
+                stem = f"real5_results_rep_d{d}_eta{int(eta)}_P{P:g}" if kind == "rep" else f"real5_results_xzzx_{b}_d{d}_eta{int(eta)}_P{P:g}"
+                r = _j(stem + (f"_C{C:g}" if pl == "corr" else "") + ".json") or (_j(f"real5_results_d{d}_eta1000.json") if (kind == "rep" and pl != "corr") else None)
+                if r is None or (pl in ("0.001", "0.01") and f"total_rate_leak_{pl}" not in r): ok = False; break
+                if pl in ("0.001", "0.01"): tot += r[f"total_rate_leak_{pl}"][arm]
+                else: tot += r["bit_flip_rate"][arm] + (r["phase_floor"] if kind == "rep" else 0.0)
+            row[label] = tot if ok else None
+        out[q] = row
+    return out
+
+
+if __name__ == "__main__":
+    for arm, label in (("soft", "analog single reading"), ("soft_x2", "analog + two readings per check (assumes no extra gate noise)")):
+        t = table(arm); print(f"\n== {label}: logical error per shot, % ==")
+        for (m, eta), share in SCHEDULE: print(f"  burst x{m}, eta {eta}: " + "  ".join(f"{q}q " + ("n/a" if t.get((q, m, eta)) is None else f"{t[(q, m, eta)] * 100:.4f}") for q in (15, 33, 71, 97)) + f"   -> controller picks {choose(t, m, eta)}")
+        for k, v in evaluate(t).items(): print(f"{k:16}", "n/a" if v is None else f"average error {v[0] * 100:.4f}%  average qubits {v[1]:.1f}")
+        print(f"  -- quiet condition with extras added ({arm}), error per shot %, decoder not told about leakage or correlation --")
+        for q, row in addons(arm).items(): print(f"  {q}q " + "  ".join(f"{k}: " + ("n/a" if v is None else f"{v * 100:.4f}") for k, v in row.items()))
+@@@FILE hybrid/twotier_test.py
+"""Test of the Two-Tier summary's headline (0.278% -> 0.0816% logical error per cycle, 3.4x, six simultaneous faults) on a Stim distance-7 rotated surface code (97 qubits).
+Arms: blind (fault-unaware fixed weights, the 'host only, stale' analogue), reaction after L cycles (L=1 ~ an on-chip fast tier, L=4 and 9 ~ a 4-10 us host round trip at
+1.1 us per cycle), estimated (weights learned from syndromes alone), and an oracle. The fault strength is calibrated so the blind arm lands near 0.278%/cycle, so the
+absolute level is matched by construction; only the RATIOS are a result. Latency itself is not measurable in simulation: L is an assumed input. SIMULATION ONLY.
+Run: python -m hybrid.twotier_test [shots]"""
+import sys, json, math, numpy as np, stim, pymatching
+from decision_core.adaptive import estimate_matching
+
+D, ROUNDS, P_BASE = 7, 15, 0.002
+
+
+def build(p_extra=None):
+    c = stim.Circuit.generated("surface_code:rotated_memory_z", distance=D, rounds=ROUNDS, after_clifford_depolarization=P_BASE, before_round_data_depolarization=P_BASE,
+                               before_measure_flip_probability=P_BASE, after_reset_flip_probability=P_BASE)
+    data = sorted({t.value for inst in c.flattened() if inst.name == "M" for t in inst.targets_copy()})[-49:]
+    return c, data
+
+
+def add_faults(circ, qubits, p):
+    out = stim.Circuit()
+    for inst in circ:
+        if isinstance(inst, stim.CircuitRepeatBlock): out.append(stim.CircuitRepeatBlock(inst.repeat_count, add_faults(inst.body_copy(), qubits, p)))
+        else:
+            out.append(inst)
+            if inst.name == "DEPOLARIZE1" and any(t.value in qubits for t in inst.targets_copy()): out.append("DEPOLARIZE1", qubits, p)
+    return out
+
+
+def matching(c): return pymatching.Matching.from_detector_error_model(c.detector_error_model(decompose_errors=True))
+
+
+def blend(m_stale, m_true, layer, L):
+    """Edges whose earliest detector is in cycle < L keep the stale (fault-unaware) weights; later edges use the true/learned ones."""
+    stale = {}
+    for u, v, a in m_stale.edges(): stale[(u, -1 if v is None else v)] = a
+    m = pymatching.Matching()
+    for u, v, a in m_true.edges():
+        key = (u, -1 if v is None else v); lo = layer[u] if v is None else min(layer[u], layer[v]); src = stale.get(key, a) if lo < L else a
+        if v is None: m.add_boundary_edge(u, fault_ids=a["fault_ids"], weight=src["weight"], error_probability=src["error_probability"], merge_strategy="replace")
+        else: m.add_edge(u, v, fault_ids=a["fault_ids"], weight=src["weight"], error_probability=src["error_probability"], merge_strategy="replace")
+    return m
+
+
+def per_cycle(k, n): P = k / n; return 0.5 * (1 - (1 - 2 * P) ** (1 / ROUNDS))
+
+
+def ratio_ci(k1, k2):
+    """Rate ratio k1/k2 with a 95% interval (log-normal approximation, independent samples)."""
+    r = k1 / k2; se = math.sqrt(1 / k1 + 1 / k2); return r, r * math.exp(-1.96 * se), r * math.exp(1.96 * se)
+
+
+def run(p_extra, n=400_000, seed=1, est=40_000, layout="spread"):
+    c0, data = build(); faulty = data[::8][:6] if layout == "spread" else data[20:26]; c1 = add_faults(c0, faulty, p_extra)
+    co = c1.get_detector_coordinates(); layer = {i: int(round(co[i][-1])) for i in range(c1.num_detectors)}
+    m_blind, m_true = matching(c0), matching(c1)
+    det, obs = c1.compile_detector_sampler(seed=seed).sample(n, separate_observables=True); y = obs[:, 0]; res = {}
+    errs = lambda pred: int((pred[:, 0] != y).sum())
+    res["blind"] = errs(m_blind.decode_batch(det)); res["oracle"] = errs(m_true.decode_batch(det))
+    for L in (1, 4, 9): res[f"react_L{L}"] = errs(blend(m_blind, m_true, layer, L).decode_batch(det))
+    m_est = estimate_matching(m_blind, det[:est]); res["estimated"] = int((m_est.decode_batch(det[est:])[:, 0] != y[est:]).sum()); res["estimated_shots"] = n - est
+    res["shots"] = n; res["faulty_qubits"] = faulty; return res
+
+
+def pooled(rs, key):
+    k = sum(r[key] for r in rs); n = sum(r["shots"] for r in rs); return k, n
+
+
+def sweep(seeds=8, n=200_000, quick=3):
+    """Calibrate the fault strength so the blind arm lands near 0.278% per cycle, then run many seeds there and at other strengths and a clustered layout."""
+    cal = {pe: per_cycle(*pooled([run(pe, n=20_000, seed=99)], "blind")) for pe in (0.07, 0.08, 0.09, 0.1)}; print("calibration (blind per cycle):", {k: f"{v:.3%}" for k, v in cal.items()}, flush=True)
+    pm = min(cal, key=lambda k: abs(cal[k] - 0.00278)); plan = [("matched", pm, "spread", seeds), ("clustered", pm, "cluster", quick)] + [(f"strength {pe}", pe, "spread", quick) for pe in (0.06, 0.12)]
+    out = {}
+    for name, pe, lay, ns in plan:
+        rs = [run(pe, n=n, seed=100 + s, layout=lay) for s in range(ns)]; kb, nn = pooled(rs, "blind"); row = dict(p_extra=pe, layout=lay, seeds=ns, shots=nn, blind_per_cycle=per_cycle(kb, nn))
+        for arm in ("react_L1", "react_L4", "react_L9", "oracle"):
+            ka, _ = pooled(rs, arm); row[arm] = dict(per_cycle=per_cycle(ka, nn), ratio=ratio_ci(kb, max(ka, 1)))
+        row["per_seed_ratio_L1"] = [round(r["blind"] / max(r["react_L1"], 1), 2) for r in rs]; row["estimated_ratio"] = None
+        ke = sum(r["estimated"] for r in rs); ne = sum(r["estimated_shots"] for r in rs); kbe = sum(r["blind"] * r["estimated_shots"] / r["shots"] for r in rs); row["estimated_ratio"] = ratio_ci(kbe, max(ke, 1))
+        out[name] = row; l1 = row["react_L1"]["ratio"]; o = row["oracle"]["ratio"]
+        print(f"{name:14} p_extra {pe} blind {row['blind_per_cycle']:.3%}/cycle ({nn} shots)  L1 {l1[0]:.2f} ({l1[1]:.2f}-{l1[2]:.2f})  L4 {row['react_L4']['ratio'][0]:.2f}  L9 {row['react_L9']['ratio'][0]:.2f}  oracle {o[0]:.2f} ({o[1]:.2f}-{o[2]:.2f})  learned {row['estimated_ratio'][0]:.2f}  per-seed L1 {row['per_seed_ratio_L1']}", flush=True)
+    json.dump(out, open("twotier_sweep_results.json", "w"), indent=1, default=float); return out
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "sweep": sweep()
+    else: print("use: python -m hybrid.twotier_test sweep")
+@@@FILE SHA256SUMS.txt
+29a0c0a70e88b17e4ae847296439b5d03457c48471793a1a5b6ca8c465eacd15  run_suite.py
+c6fb1dd6d76b278f619a92dfff14ed37c7082a695ac88850ccfa67efb352fc8f  verify.py
+4181453a23ce9baa6a333ee32ba570d95c2e9b6cf51a1491679ae1429ca3eece  manifest.py
+30e3964413ecd1895c8f119f4df56878f956e2bda3406df11cce50f770226ce9  bci_glasses/__init__.py
+8a3b50e999ff6a33b1419cbd4e09f617985a1144990c1f0b301cf1cca3e83b01  bci_glasses/secure_link.py
+7d75a9c8a2dc84d41582674102ecb675ee159835eba558c0ff0355ab33c2ca1d  decision_core/__init__.py
+f05871c428d204f34db681e8f66982bcd23d6ee1e9bec8f2769f04858ee76b22  decision_core/adaptive.py
+cfd4f9ef18ae45e8eaa15606479d03d8e10660cb3b0205b2a162305f42834092  decision_core/core.py
+66540a0d2ce12953d7ae4d7f463c638c00e310676c3db8e21e6a8bc118fa3f76  hybrid/__init__.py
+15e09142bc8b27ed781a062d7eadf894119e20b71d179c66fa2a4e0c8fb6dc25  hybrid/lag_control.py
+e692b6d0e7c83ae36b7b8b5361f2b97ff925c7f2054acea94c6e3960896a0da7  hybrid/orchestrator.py
+6aa76dbfa61b12010146ed04c68830647ca2a12787d1203a62da0120d9b209ca  hybrid/placement.py
+9ecef454ae78df16bf6550cbbe3a0e09aed395bda7794050e7fd17c722d9fac6  hybrid/plugin.py
+3b406bc7e85550c80abe8944f1b8a10726415ee46c66c6d94177ef0d35ef4c3b  hybrid/real5.py
+3246810855b771c2ed5ccd485002cc478f7cb280cffeee3aade4edf85c5f8764  hybrid/rules.py
+3890e789348484a7de800543cfab2454b7f904d8e4ea43d69bb9a52c350ee6cb  hybrid/soft_surface.py
+c7106866600d539fd808371d46aade55f5de84b24ac51565556a4113eabca8ad  hybrid/stack.py
+3cd1b52ebda00c6b221b3ba8ce5fa5b505015db663d052c6aa3509a25a448cab  hybrid/tidal_sync.py
+245498994319a6dcb97ed2b2de3d0ac87a62bc4e9df51c1a2f3cc2a6295a95cb  hybrid/tiers.py
+161cd9dc0d21b5a45ad46b8bdbb8c11e564d7ace1c1e4b07895c111247b965a5  hybrid/twotier_test.py
+@@@FILE requirements.txt
+stim==1.16.0
+pymatching==2.4.0
+numpy==2.5.3
+scipy==1.18.1
+pyyaml
+pytest
+@@@FILE reference_results/real5_results_rep_d17_eta1000_P0.002.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 100000,
+ "qubits": 33,
+ "bit_flip_errors": {
+  "hard": 0,
+  "soft": 0,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0003831870504047985,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ }
+}
+@@@FILE reference_results/real5_results_rep_d17_eta1000_P0.002_C0.0005.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 100000,
+ "qubits": 33,
+ "bit_flip_errors": {
+  "hard": 0,
+  "soft": 0,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0003831870504047985,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0003831870504047985,
+  "soft": 0.0003831870504047985,
+  "soft_x2": 0.0003831870504047985
+ }
+}
+@@@FILE reference_results/real5_results_rep_d17_eta1000_P0.008.json
+{
+ "eta": 1000.0,
+ "P": 0.008,
+ "shots": 100000,
+ "qubits": 33,
+ "bit_flip_errors": {
+  "hard": 0,
+  "soft": 0,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0015309945843519635,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0015309945843519635,
+  "soft": 0.0015309945843519635,
+  "soft_x2": 0.0015309945843519635
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0015309945843519635,
+  "soft": 0.0015309945843519635,
+  "soft_x2": 0.0015309945843519635
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.0015309945843519635,
+  "soft": 0.0015309945843519635,
+  "soft_x2": 0.0015309945843519635
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0015309945843519635,
+  "soft": 0.0015309945843519635,
+  "soft_x2": 0.0015309945843519635
+ }
+}
+@@@FILE reference_results/real5_results_rep_d17_eta1000_P0.016.json
+{
+ "eta": 1000.0,
+ "P": 0.016,
+ "shots": 100000,
+ "qubits": 33,
+ "bit_flip_errors": {
+  "hard": 1,
+  "soft": 0,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 1e-05,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0030573211404378853,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0030673211404378853,
+  "soft": 0.0030573211404378853,
+  "soft_x2": 0.0030573211404378853
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0030672364964522067,
+  "soft": 0.0030573211404378853,
+  "soft_x2": 0.0030573211404378853
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.003066505872662045,
+  "soft": 0.0030573211404378853,
+  "soft_x2": 0.0030573211404378853
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0030615770416717717,
+  "soft": 0.0030573211404378853,
+  "soft_x2": 0.0030573211404378853
+ }
+}
+@@@FILE reference_results/real5_results_rep_d8_eta1000_P0.002.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 300000,
+ "qubits": 15,
+ "bit_flip_errors": {
+  "hard": 12,
+  "soft": 0,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 4e-05,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.00017330357670836127,
+ "leak_variant_mean_rate": {
+  "hard": 0.00034166666666666666,
+  "soft": 2.5e-05,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.00021330357670836127,
+  "soft": 0.00017330357670836127,
+  "soft_x2": 0.00017330357670836127
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.00021450789335273953,
+  "soft": 0.00017340338195513295,
+  "soft_x2": 0.00017330357670836127
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.00022513789646972472,
+  "soft": 0.00017428432143996598,
+  "soft_x2": 0.00017330357670836127
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0003131637628731744,
+  "soft": 0.00018157928274411926,
+  "soft_x2": 0.00017330357670836127
+ }
+}
+@@@FILE reference_results/real5_results_rep_d8_eta1000_P0.002_C0.0005.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 100000,
+ "qubits": 15,
+ "bit_flip_errors": {
+  "hard": 14,
+  "soft": 4,
+  "soft_x2": 3
+ },
+ "bit_flip_rate": {
+  "hard": 0.00014,
+  "soft": 4e-05,
+  "soft_x2": 3e-05
+ },
+ "phase_floor": 0.00017330357670836127,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.00031330357670836126,
+  "soft": 0.00021330357670836127,
+  "soft_x2": 0.00020330357670836127
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0003127446673264399,
+  "soft": 0.00021314388831352658,
+  "soft_x2": 0.00020318381041223527
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.00030781140621137493,
+  "soft": 0.00021173438513779374,
+  "soft_x2": 0.00020212668303043563
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0002669596229081165,
+  "soft": 0.0002000624470511485,
+  "soft_x2": 0.00019337272946545167
+ }
+}
+@@@FILE reference_results/real5_results_rep_d8_eta1000_P0.008.json
+{
+ "eta": 1000.0,
+ "P": 0.008,
+ "shots": 100000,
+ "qubits": 15,
+ "bit_flip_errors": {
+  "hard": 29,
+  "soft": 9,
+  "soft_x2": 4
+ },
+ "bit_flip_rate": {
+  "hard": 0.00029,
+  "soft": 9e-05,
+  "soft_x2": 4e-05
+ },
+ "phase_floor": 0.0006928573891886169,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0009828573891886168,
+  "soft": 0.000782857389188617,
+  "soft_x2": 0.0007328573891886169
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0009816996483260655,
+  "soft": 0.0007824980903002389,
+  "soft_x2": 0.0007326977007937823
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.0009714807503020024,
+  "soft": 0.00077932670815484,
+  "soft_x2": 0.0007312881976180494
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0008868591991738242,
+  "soft": 0.0007530648474598882,
+  "soft_x2": 0.0007196162595314041
+ }
+}
+@@@FILE reference_results/real5_results_rep_d8_eta1000_P0.016.json
+{
+ "eta": 1000.0,
+ "P": 0.016,
+ "shots": 100000,
+ "qubits": 15,
+ "bit_flip_errors": {
+  "hard": 220,
+  "soft": 128,
+  "soft_x2": 66
+ },
+ "bit_flip_rate": {
+  "hard": 0.0022,
+  "soft": 0.00128,
+  "soft_x2": 0.00066
+ },
+ "phase_floor": 0.0013847637529113,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0035847637529113,
+  "soft": 0.0026647637529113,
+  "soft_x2": 0.0020447637529113
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0035759808911953925,
+  "soft": 0.00265965372427659,
+  "soft_x2": 0.0020421288943965276
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.0034984582165300863,
+  "soft": 0.002614549622653139,
+  "soft_x2": 0.002018872091996936
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0028565016217645964,
+  "soft": 0.0022410476038804907,
+  "soft_x2": 0.0018262851135672888
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d6_eta1000_P0.002.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 30000,
+ "qubits": 11,
+ "bit_flip_errors": {
+  "hard": 453,
+  "soft": 47,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.0151,
+  "soft": 0.0015666666666666667,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.020694444444444442,
+  "soft": 0.0025,
+  "soft_x2": 3.472222222222222e-05
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0151,
+  "soft": 0.0015666666666666667,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.015199804058925995,
+  "soft": 0.0015833171948688187,
+  "soft_x2": 6.194392932348147e-07
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.016021992470789153,
+  "soft": 0.0017204846756960388,
+  "soft_x2": 5.722396169247469e-06
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.01977802985835531,
+  "soft": 0.002347112561605785,
+  "soft_x2": 2.9034445496246965e-05
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d6_eta1000_P0.002_C0.0005.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 30000,
+ "qubits": 11,
+ "bit_flip_errors": {
+  "hard": 455,
+  "soft": 51,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.015166666666666667,
+  "soft": 0.0017,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.015166666666666667,
+  "soft": 0.0017,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0148960955833817,
+  "soft": 0.0016696722522032234,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.012667124019939373,
+  "soft": 0.0014198314835536438,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0024844208739059925,
+  "soft": 0.0002784735485037486,
+  "soft_x2": 0.0
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d6_eta1000_P0.008.json
+{
+ "eta": 1000.0,
+ "P": 0.008,
+ "shots": 30000,
+ "qubits": 11,
+ "bit_flip_errors": {
+  "hard": 755,
+  "soft": 131,
+  "soft_x2": 2
+ },
+ "bit_flip_rate": {
+  "hard": 0.025166666666666667,
+  "soft": 0.004366666666666666,
+  "soft_x2": 6.666666666666667e-05
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.025166666666666667,
+  "soft": 0.004366666666666666,
+  "soft_x2": 6.666666666666667e-05
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.024717697066930073,
+  "soft": 0.004288765981149456,
+  "soft_x2": 6.547734322365582e-05
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.021019073923196102,
+  "soft": 0.0036470181244221047,
+  "soft_x2": 5.567966602171153e-05
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.004122500570986867,
+  "soft": 0.0007152948010586483,
+  "soft_x2": 1.0920531313872495e-05
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d6_eta1000_P0.016.json
+{
+ "eta": 1000.0,
+ "P": 0.016,
+ "shots": 30000,
+ "qubits": 11,
+ "bit_flip_errors": {
+  "hard": 1288,
+  "soft": 309,
+  "soft_x2": 28
+ },
+ "bit_flip_rate": {
+  "hard": 0.04293333333333333,
+  "soft": 0.0103,
+  "soft_x2": 0.0009333333333333333
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.04293333333333333,
+  "soft": 0.0103,
+  "soft_x2": 0.0009333333333333333
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.042167409036034345,
+  "soft": 0.010116249528054825,
+  "soft_x2": 0.0009166828051311815
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.03585770491798222,
+  "soft": 0.00860250840035443,
+  "soft_x2": 0.0007795153243039613
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.007032822166133886,
+  "soft": 0.0016872220879933005,
+  "soft_x2": 0.00015288743839421493
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d6_eta10_P0.002.json
+{
+ "eta": 10.0,
+ "P": 0.002,
+ "shots": 30000,
+ "qubits": 11,
+ "bit_flip_errors": {
+  "hard": 483,
+  "soft": 62,
+  "soft_x2": 3
+ },
+ "bit_flip_rate": {
+  "hard": 0.0161,
+  "soft": 0.0020666666666666667,
+  "soft_x2": 0.0001
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0161,
+  "soft": 0.0020666666666666667,
+  "soft_x2": 0.0001
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.01581277838851288,
+  "soft": 0.0020297976399333306,
+  "soft_x2": 9.821601483548374e-05
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.013446639344243333,
+  "soft": 0.0017260696466730573,
+  "soft_x2": 8.351949903256729e-05
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0026373083123002075,
+  "soft": 0.00033853647073004735,
+  "soft_x2": 1.6380796970808743e-05
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d6_eta10_P0.016.json
+{
+ "eta": 10.0,
+ "P": 0.016,
+ "shots": 30000,
+ "qubits": 11,
+ "bit_flip_errors": {
+  "hard": 2635,
+  "soft": 1435,
+  "soft_x2": 803
+ },
+ "bit_flip_rate": {
+  "hard": 0.08783333333333333,
+  "soft": 0.04783333333333333,
+  "soft_x2": 0.026766666666666668
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.08783333333333333,
+  "soft": 0.04783333333333333,
+  "soft_x2": 0.026766666666666668
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.08626639969716654,
+  "soft": 0.04697999376297305,
+  "soft_x2": 0.026289153304297815
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.07335795998360493,
+  "soft": 0.03995016037057802,
+  "soft_x2": 0.022355385907717178
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.014387800006027011,
+  "soft": 0.007835481217703515,
+  "soft_x2": 0.004384593322519807
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d7_eta1000_P0.002.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 30000,
+ "qubits": 13,
+ "bit_flip_errors": {
+  "hard": 338,
+  "soft": 20,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.011266666666666666,
+  "soft": 0.0006666666666666666,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.014166666666666666,
+  "soft": 0.0011111111111111111,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.011266666666666666,
+  "soft": 0.0006666666666666666,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.011336856835553563,
+  "soft": 0.0006774237806723213,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.011897101730009171,
+  "soft": 0.0007632850671789279,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.01391948248540731,
+  "soft": 0.0010732284779679149,
+  "soft_x2": 0.0
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d7_eta1000_P0.002_C0.0005.json
+{
+ "eta": 1000.0,
+ "P": 0.002,
+ "shots": 30000,
+ "qubits": 13,
+ "bit_flip_errors": {
+  "hard": 369,
+  "soft": 26,
+  "soft_x2": 1
+ },
+ "bit_flip_rate": {
+  "hard": 0.0123,
+  "soft": 0.0008666666666666666,
+  "soft_x2": 3.3333333333333335e-05
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.0123,
+  "soft": 0.0008666666666666666,
+  "soft_x2": 3.3333333333333335e-05
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.012002296869893509,
+  "soft": 0.0008456902943556402,
+  "soft_x2": 3.252654978290924e-05
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.00962608576582317,
+  "soft": 0.0006782607856677572,
+  "soft_x2": 2.6086953294913742e-05
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0010484018722379585,
+  "soft": 7.387113462923285e-05,
+  "soft_x2": 2.8411974857397254e-06
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d7_eta1000_P0.008.json
+{
+ "eta": 1000.0,
+ "P": 0.008,
+ "shots": 30000,
+ "qubits": 13,
+ "bit_flip_errors": {
+  "hard": 503,
+  "soft": 73,
+  "soft_x2": 0
+ },
+ "bit_flip_rate": {
+  "hard": 0.016766666666666666,
+  "soft": 0.0024333333333333334,
+  "soft_x2": 0.0
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.016766666666666666,
+  "soft": 0.0024333333333333334,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.016360854540803348,
+  "soft": 0.0023744381341523745,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.013121737507341611,
+  "soft": 0.001904347590528703,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0.01": {
+  "hard": 0.0014291223353270818,
+  "soft": 0.00020740741645899994,
+  "soft_x2": 0.0
+ }
+}
+@@@FILE reference_results/real5_results_xzzx_x_d7_eta1000_P0.016.json
+{
+ "eta": 1000.0,
+ "P": 0.016,
+ "shots": 30000,
+ "qubits": 13,
+ "bit_flip_errors": {
+  "hard": 1061,
+  "soft": 202,
+  "soft_x2": 13
+ },
+ "bit_flip_rate": {
+  "hard": 0.035366666666666664,
+  "soft": 0.006733333333333333,
+  "soft_x2": 0.0004333333333333333
+ },
+ "phase_floor": 0.0,
+ "leak_variant_mean_rate": {
+  "hard": 0.0,
+  "soft": 0.0,
+  "soft_x2": 0.0
+ },
+ "total_rate_leak_0": {
+  "hard": 0.035366666666666664,
+  "soft": 0.006733333333333333,
+  "soft_x2": 0.0004333333333333333
+ },
+ "total_rate_leak_0.0001": {
+  "hard": 0.0345106693196667,
+  "soft": 0.0065703630561476664,
+  "soft_x2": 0.0004228451471778201
+ },
+ "total_rate_leak_0.001": {
+  "hard": 0.027678257445903475,
+  "soft"
